@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -108,9 +109,13 @@ fun App(viewModel: GameViewModel) {
             ThemeMode.DARK -> true
         }
         val density = LocalDensity.current
-        val tips = Tips(ui.settings.seenTips) { id -> viewModel.updateSettings { it.copy(seenTips = it.seenTips + id) } }
+        // Bileşim yerelleri gerçek girdileri değişince yenilenir: her durum değişiminde yeni nesne verilirse bütün ağaç
+        // (statik yerel) geçersizleşir.
+        val seenTips = ui.settings.seenTips
+        val tips = remember(seenTips, viewModel) { Tips(seenTips) { id -> viewModel.updateSettings { it.copy(seenTips = it.seenTips + id) } } }
         // Yazı boyutu ayarı cihazın yazı ölçeğinin üstüne çarpılır.
-        val scaled = Density(density.density, density.fontScale * ui.settings.textSize.scale)
+        val textScale = ui.settings.textSize.scale
+        val scaled = remember(density, textScale) { Density(density.density, density.fontScale * textScale) }
         CompositionLocalProvider(
             LocalDensity provides scaled,
             LocalAppDensity provides scaled,
@@ -124,6 +129,15 @@ fun App(viewModel: GameViewModel) {
                     GameScaffold(ui, scene, status, viewModel)
                 } else {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                    // Başlıkta da iletiler görünür (ör. "Devam et" başarısız): yoksa ileti bir sonraki oyunun içinde çıkardı.
+                    val snackbar = remember { SnackbarHostState() }
+                    val messageText = ui.message?.let { stringResource(messageRes(it)) }
+                    val scope = rememberCoroutineScope()
+                    LaunchedEffect(ui.message) {
+                        if (ui.message == null) return@LaunchedEffect
+                        messageText?.let { scope.launch { snackbar.showSnackbar(it) } }
+                        viewModel.consumeMessage()
+                    }
                     TitleScreen(
                         lang = ui.lang,
                         autosave = ui.autosave,
@@ -136,6 +150,7 @@ fun App(viewModel: GameViewModel) {
                         ready = ui.engineReady,
                         archive = ui.archive,
                     )
+                    SnackbarHost(snackbar, modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding())
                     }
                 }
             }
@@ -149,17 +164,7 @@ private fun GameScaffold(ui: UiState, scene: SceneView, status: StatusView, view
     var tab by rememberSaveable { mutableStateOf(Tab.STORY) }
     val snackbar = remember { SnackbarHostState() }
 
-    val messageText = ui.message?.let {
-        stringResource(
-            when (it) {
-                UiMessage.SAVED -> R.string.msg_saved
-                UiMessage.LOADED -> R.string.msg_loaded
-                UiMessage.LOAD_FAILED -> R.string.msg_load_failed
-                UiMessage.IRONMAN_NO_MANUAL -> R.string.msg_ironman_no_manual
-                UiMessage.ACTION_FAILED -> R.string.msg_action_failed
-            },
-        )
-    }
+    val messageText = ui.message?.let { stringResource(messageRes(it)) }
     // Mesaj, anahtardan bağımsız bir kapsamda gösterilir; böylece mesajı tüketmek snackbar'ı kapatmaz.
     val scope = rememberCoroutineScope()
     LaunchedEffect(ui.message) {
@@ -251,10 +256,13 @@ private fun GameScaffold(ui: UiState, scene: SceneView, status: StatusView, view
                 typewriter = ui.settings.typewriter && !Game.reduceMotion,
                 haptics = ui.settings.haptics,
                 showDanger = status.showDanger,
-                onChoose = viewModel::choose,
-                onHub = viewModel::hubAction,
+                // Eylem, çizildiği turla birlikte gider: çift dokunuşun ikincisi yeni sahneye uygulanmaz.
+                onChoose = { id -> viewModel.choose(id, ui.turn) },
+                onHub = { action -> viewModel.hubAction(action, ui.turn) },
                 onBackToTitle = viewModel::backToTitle,
                 ending = ui.ending,
+                hasHistory = ui.views?.hasHistory == true,
+                history = { ui.views?.history ?: emptyList() },
                 modifier = content,
             )
             Tab.STATUS -> StatusScreen(status, ui.actionNotices, viewModel::allocate, content)
@@ -309,6 +317,15 @@ private fun GameScaffold(ui: UiState, scene: SceneView, status: StatusView, view
         scene.prompt?.let { p -> PromptOverlay(p, ui.settings.haptics) { option -> viewModel.resolvePrompt(p.kind, p.subject, option) } }
     }
     }
+}
+
+private fun messageRes(message: UiMessage): Int = when (message) {
+    UiMessage.SAVED -> R.string.msg_saved
+    UiMessage.LOADED -> R.string.msg_loaded
+    UiMessage.LOAD_FAILED -> R.string.msg_load_failed
+    UiMessage.IRONMAN_NO_MANUAL -> R.string.msg_ironman_no_manual
+    UiMessage.ACTION_FAILED -> R.string.msg_action_failed
+    UiMessage.NO_CHECKPOINT -> R.string.msg_no_checkpoint
 }
 
 /** Üst bilgi: gün, yer ve HP/MP çubukları. */

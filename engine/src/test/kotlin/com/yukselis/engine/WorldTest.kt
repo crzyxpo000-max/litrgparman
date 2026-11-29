@@ -143,13 +143,14 @@ class WorldTest {
 
     @Test
     fun `zamaninda kapatilmayan kapi tasar`() {
+        // Üs bölgesinde kapı olmaz (girilemez); taşma bir görev bölgesinde sınanır.
         var s = atHub()
-        val r = s.regions.getValue("ogretici_orman")
-        s = s.copy(regions = s.regions + ("ogretici_orman" to r.copy(gates = listOf(Gate(99, Grade.F, listOf("sis_tazisi"), 0, s.day - 1)))))
-        val danger = s.regions.getValue("ogretici_orman").danger
+        val r = s.regions.getValue("harabe_carsi")
+        s = s.copy(regions = s.regions + ("harabe_carsi" to r.copy(gates = listOf(Gate(99, Grade.F, listOf("vitrin_mankeni"), 0, s.day - 1)))))
+        val danger = s.regions.getValue("harabe_carsi").danger
         s = engine.world.startDay(s, advance = true).state
-        assertTrue(s.regions.getValue("ogretici_orman").gates.none { it.uid == 99 })
-        assertEquals(danger + 15, s.regions.getValue("ogretici_orman").danger.coerceAtMost(danger + 15))
+        assertTrue(s.regions.getValue("harabe_carsi").gates.none { it.uid == 99 })
+        assertEquals(danger + 15, s.regions.getValue("harabe_carsi").danger.coerceAtMost(danger + 15))
         assertEquals(1, s.variable("kapi_tasma_sayisi"))
     }
 

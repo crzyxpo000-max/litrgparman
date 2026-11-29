@@ -70,6 +70,21 @@ class KatAnlariTest {
     }
 
     @Test
+    fun `tutmayan zar da duruma yazılır`() {
+        // Zar tutmadığında ilerlemiş zar durumu atılırsa bir sonraki çekiliş aynı sayıyı yeniden kullanır.
+        val s = atTower()
+        val misses = (1L..200L).map { r -> s.copy(rngState = r) to engine.world.rollTowerMoment(s.copy(rngState = r), 41..41) }.filter { it.second.eventId == null }
+        assertTrue(misses.isNotEmpty())
+        misses.forEach { (before, m) ->
+            assertTrue(m.state.rngState != before.rngState)
+            assertEquals(before.copy(rngState = m.state.rngState), m.state)
+        }
+        // Günün anı kullanılmışsa zar hiç atılmaz.
+        val (used, _) = hit(s)
+        assertEquals(used, engine.world.rollTowerMoment(used, 42..42).state)
+    }
+
+    @Test
     fun `aynı varyasyon otuz gün tekrar etmez`() {
         val (st, id) = hit(atTower(day = 250))
         assertEquals("test_kule_an", id)

@@ -57,7 +57,9 @@ import com.yukselis.protocol.ui.theme.rarityColorOf
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshots.SnapshotStateMap
 import com.yukselis.protocol.ui.components.Glossary
 import com.yukselis.protocol.ui.components.HelpButton
 import com.yukselis.protocol.ui.components.TipCard
@@ -70,13 +72,14 @@ import kotlin.math.log10
 fun StatusScreen(
     status: StatusView,
     notices: List<NoticeView>,
-    onAllocate: (Map<Stat, Int>) -> Unit,
+    /** Dağıtım ve onay penceresinin çizildiği andaki serbest puan (çift dokunuş iki kez harcamasın). */
+    onAllocate: (Map<Stat, Int>, Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    // Onaylanmamış dağıtım; onaydan sonra geri alınamaz.
-    val pending = remember(status.freePoints, status.stats) { mutableStateMapOf<Stat, Int>() }
+    // Onaylanmamış dağıtım; onaydan sonra geri alınamaz. Ekran döndürülünce / tema değişince kaybolmaz.
+    val pending = rememberSaveable(status.freePoints, status.stats, saver = PendingSaver) { mutableStateMapOf<Stat, Int>() }
     val spent = pending.values.sum()
-    var confirm by remember { mutableStateOf(false) }
+    var confirm by rememberSaveable { mutableStateOf(false) }
 
     var tab by rememberSaveable { mutableIntStateOf(0) }
     Column(modifier = modifier.fillMaxSize()) {
@@ -151,13 +154,27 @@ fun StatusScreen(
             confirmButton = {
                 TextButton(onClick = {
                     confirm = false
-                    onAllocate(pending.filterValues { it > 0 }.toMap())
+                    onAllocate(pending.filterValues { it > 0 }.toMap(), status.freePoints)
                 }) { Text(stringResource(R.string.confirm)) }
             },
             dismissButton = { TextButton(onClick = { confirm = false }) { Text(stringResource(R.string.cancel)) } },
         )
     }
 }
+
+/** Bekleyen dağıtım: stat adı → puan çiftleri olarak saklanır. */
+private val PendingSaver = listSaver<SnapshotStateMap<Stat, Int>, String>(
+    save = { map -> map.entries.filter { it.value > 0 }.map { "${it.key.name}=${it.value}" } },
+    restore = { list ->
+        mutableStateMapOf<Stat, Int>().apply {
+            list.forEach { entry ->
+                val stat = Stat.entries.firstOrNull { it.name == entry.substringBefore('=') }
+                val n = entry.substringAfter('=').toIntOrNull()
+                if (stat != null && n != null) put(stat, n)
+            }
+        }
+    },
+)
 
 @Composable
 private fun StatsTab(status: StatusView, pending: MutableMap<Stat, Int>, spent: Int, onConfirm: () -> Unit) {

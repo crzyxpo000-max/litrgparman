@@ -63,7 +63,7 @@ fun EchoLine(text: String, modifier: Modifier = Modifier, style: TextStyle = Gam
         modifier = modifier
             .drawBehind {
                 drawRect(g.echo, topLeft = Offset(size.width, 0f), size = Size(3.dp.toPx(), size.height))
-                drawRect(Color(0xFF2C6BFF), topLeft = Offset(-1.dp.toPx(), 0f), size = Size(1.dp.toPx(), size.height))
+                drawRect(g.echoShift, topLeft = Offset(-1.dp.toPx(), 0f), size = Size(1.dp.toPx(), size.height))
             }
             .background(g.echoPaper)
             .padding(horizontal = 8.dp, vertical = 4.dp),
@@ -94,15 +94,13 @@ fun OutlinedButton(
     enabled: Boolean = true,
     shape: Shape = GameShapes.button,
     colors: ButtonColors = ButtonDefaults.outlinedButtonColors(),
-    border: BorderStroke? = BorderStroke(1.dp, if (enabled) Game.colors.outlineFor() else Game.colors.line),
+    border: BorderStroke? = BorderStroke(1.dp, if (enabled) Game.colors.outline else Game.colors.line),
     contentPadding: PaddingValues = ButtonDefaults.ContentPadding,
     content: @Composable RowScope.() -> Unit,
 ) = androidx.compose.material3.OutlinedButton(
     onClick = onClick, modifier = modifier, enabled = enabled, shape = shape, colors = colors,
     border = border, contentPadding = contentPadding, content = content,
 )
-
-private fun com.yukselis.protocol.ui.theme.GameColors.outlineFor(): Color = if (isDark) Color(0xFF2E4566) else Color(0xFF8A9AB0)
 
 /** İnce dikey vurgu çizgisi (sezgi, yoldaş görüşü). */
 fun Modifier.leftRule(color: Color, width: Dp = 2.dp): Modifier =

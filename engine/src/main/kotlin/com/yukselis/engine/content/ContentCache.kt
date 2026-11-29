@@ -24,6 +24,10 @@ data class ContentBundle(
     val files: Map<String, JsonObject>,
     val events: List<JsonObject>,
     val npcs: List<JsonObject>,
+    /** Kaynak dosya yolları (`stories`/`events`/`npcs` ile aynı sırada); yalnız hata iletisi içindir, önbelleğe yazılmaz. */
+    val storyNames: List<String> = emptyList(),
+    val eventNames: List<String> = emptyList(),
+    val npcNames: List<String> = emptyList(),
 )
 
 /**
@@ -33,22 +37,29 @@ data class ContentBundle(
  * Biçim:
  * - sihirli sayı (`YPCB`), sürüm (`VERSION`)
  * - ortak anahtar sözlüğü (tekrarlanan `tr`, `en`, `id`, `etiket`, `etkiler` … dizinle saklanır, bellek paylaşılır)
+ * - ortak değer sözlüğü (sürüm 2): en az iki kez geçen kısa skalerler (bayrak, NPC, sahne kimlikleri, `true`, sayılar)
+ *   dizinle saklanır; okurken tek bir [JsonPrimitive] örneği paylaşılır (uzun anlatı metinleri satır içi kalır)
  * - sırasıyla: `stories`, `names`, `titles`, `files`, `events`, `npcs`
  */
 object ContentCache {
     const val FILE_NAME = "content.bin"
     private const val MAGIC = 0x59504342 // "YPCB"
-    private const val VERSION = 1
+    private const val VERSION = 2
 
     private const val TAG_NULL = 0
     private const val TAG_PRIMITIVE = 1
     private const val TAG_ARRAY = 2
     private const val TAG_OBJECT = 3
+    private const val TAG_POOLED = 4
+
+    /** Bu uzunluğa kadar olan ve tekrar eden skalerler değer sözlüğüne girer. */
+    private const val POOL_MAX_CHARS = 48
     private const val BUFFER_BYTES = 64 * 1024
 
     fun write(bundle: ContentBundle, output: OutputStream) {
         val keyList = ArrayList<String>(512)
         val keyIndex = HashMap<String, Int>(512)
+        val valueCounts = HashMap<String, Int>(4096)
         fun collect(e: JsonElement) {
             when (e) {
                 is JsonObject -> e.forEach { (k, v) ->
@@ -59,7 +70,8 @@ object ContentCache {
                     collect(v)
                 }
                 is JsonArray -> e.forEach(::collect)
-                else -> Unit
+                is JsonNull -> Unit
+                is JsonPrimitive -> if (e.content.length <= POOL_MAX_CHARS) valueCounts.merge(e.content, 1, Int::plus)
             }
         }
         bundle.stories.forEach(::collect)
@@ -74,17 +86,24 @@ object ContentCache {
         out.writeInt(VERSION)
         writeVarInt(out, keyList.size)
         for (k in keyList) writeUtf(out, k)
+        // Sık geçen değer küçük dizin alır (tek baytlık varint).
+        val valueList = valueCounts.entries.filter { it.value > 1 }.sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key }).map { it.key }
+        val valueIndex = HashMap<String, Int>(valueList.size * 2)
+        valueList.forEachIndexed { i, v -> valueIndex[v] = i }
+        writeVarInt(out, valueList.size)
+        for (v in valueList) writeUtf(out, v)
 
-        writeObjectList(out, bundle.stories, keyIndex)
-        writeObject(out, bundle.names, keyIndex)
-        writeObject(out, bundle.titles, keyIndex)
+        val dict = Dict(keyIndex, valueIndex)
+        writeObjectList(out, bundle.stories, dict)
+        writeObject(out, bundle.names, dict)
+        writeObject(out, bundle.titles, dict)
         writeVarInt(out, bundle.files.size)
         for ((name, obj) in bundle.files) {
             writeUtf(out, name)
-            writeObject(out, obj, keyIndex)
+            writeObject(out, obj, dict)
         }
-        writeObjectList(out, bundle.events, keyIndex)
-        writeObjectList(out, bundle.npcs, keyIndex)
+        writeObjectList(out, bundle.events, dict)
+        writeObjectList(out, bundle.npcs, dict)
         out.flush()
     }
 
@@ -96,7 +115,9 @@ object ContentCache {
         if (version != VERSION) throw ContentFormatException("İçerik önbelleği sürümü uyumsuz: $version (beklenen $VERSION)")
 
         val keyCount = readVarInt(inp)
-        val keys = Array(keyCount) { readUtf(inp) }
+        val keyNames = Array(keyCount) { readUtf(inp) }
+        val valueCount = readVarInt(inp)
+        val keys = Pool(keyNames, Array(valueCount) { JsonPrimitive(readUtf(inp)) })
 
         val stories = readObjectList(inp, keys)
         val names = readObject(inp, keys)
@@ -112,40 +133,52 @@ object ContentCache {
         return ContentBundle(stories, names, titles, files, events, npcs)
     }
 
-    private fun writeObjectList(out: DataOutputStream, list: List<JsonObject>, keys: Map<String, Int>) {
+    /** Yazarken: anahtar ve değer dizinleri. */
+    private class Dict(val keys: Map<String, Int>, val values: Map<String, Int>)
+
+    /** Okurken: anahtar adları ve paylaşılan değer örnekleri. */
+    private class Pool(val keys: Array<String>, val values: Array<JsonPrimitive>)
+
+    private fun writeObjectList(out: DataOutputStream, list: List<JsonObject>, keys: Dict) {
         writeVarInt(out, list.size)
         for (o in list) writeObject(out, o, keys)
     }
 
-    private fun readObjectList(inp: DataInputStream, keys: Array<String>): List<JsonObject> {
+    private fun readObjectList(inp: DataInputStream, keys: Pool): List<JsonObject> {
         val n = readVarInt(inp)
         return List(n) { readObject(inp, keys) }
     }
 
-    private fun writeObject(out: DataOutputStream, obj: JsonObject, keys: Map<String, Int>) {
+    private fun writeObject(out: DataOutputStream, obj: JsonObject, keys: Dict) {
         writeVarInt(out, obj.size)
         for ((k, v) in obj) {
-            writeVarInt(out, keys.getValue(k))
+            writeVarInt(out, keys.keys.getValue(k))
             writeElement(out, v, keys)
         }
     }
 
-    private fun readObject(inp: DataInputStream, keys: Array<String>): JsonObject {
+    private fun readObject(inp: DataInputStream, keys: Pool): JsonObject {
         val n = readVarInt(inp)
         val map = LinkedHashMap<String, JsonElement>(n * 2)
         repeat(n) {
-            val k = keys[readVarInt(inp)]
+            val k = keys.keys[readVarInt(inp)]
             map[k] = readElement(inp, keys)
         }
         return JsonObject(map)
     }
 
-    private fun writeElement(out: DataOutputStream, elem: JsonElement, keys: Map<String, Int>) {
+    private fun writeElement(out: DataOutputStream, elem: JsonElement, keys: Dict) {
         when (elem) {
             is JsonNull -> out.writeByte(TAG_NULL)
             is JsonPrimitive -> {
-                out.writeByte(TAG_PRIMITIVE)
-                writeUtf(out, elem.content)
+                val pooled = keys.values[elem.content]
+                if (pooled != null) {
+                    out.writeByte(TAG_POOLED)
+                    writeVarInt(out, pooled)
+                } else {
+                    out.writeByte(TAG_PRIMITIVE)
+                    writeUtf(out, elem.content)
+                }
             }
             is JsonArray -> {
                 out.writeByte(TAG_ARRAY)
@@ -159,9 +192,10 @@ object ContentCache {
         }
     }
 
-    private fun readElement(inp: DataInputStream, keys: Array<String>): JsonElement = when (val tag = inp.readUnsignedByte()) {
+    private fun readElement(inp: DataInputStream, keys: Pool): JsonElement = when (val tag = inp.readUnsignedByte()) {
         TAG_NULL -> JsonNull
         TAG_PRIMITIVE -> JsonPrimitive(readUtf(inp))
+        TAG_POOLED -> keys.values[readVarInt(inp)]
         TAG_ARRAY -> {
             val n = readVarInt(inp)
             JsonArray(List(n) { readElement(inp, keys) })

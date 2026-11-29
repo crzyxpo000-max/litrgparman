@@ -6,6 +6,7 @@ import com.yukselis.engine.content.ContentLoader
 import com.yukselis.engine.save.SaveManager
 import com.yukselis.engine.story.StoryEngine
 import com.yukselis.protocol.data.FileSaveStorage
+import com.yukselis.protocol.data.SaveQueue
 import com.yukselis.protocol.data.SettingsStore
 import java.io.File
 
@@ -21,6 +22,12 @@ class YukselisApplication : Application() {
     val saves: SaveManager by lazy {
         SaveManager(FileSaveStorage(File(filesDir, "saves")))
     }
+
+    /**
+     * Kayıt G/Ç'sinin tek sıralı kuyruğu. Uygulama ömrüncedir: ViewModel temizlense de (ekran kapandı) bekleyen son
+     * otomatik kayıt yazılır.
+     */
+    val saveQueue: SaveQueue by lazy { SaveQueue(saves) }
 
     val settings: SettingsStore by lazy { SettingsStore(this) }
 

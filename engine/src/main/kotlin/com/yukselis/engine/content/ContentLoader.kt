@@ -54,9 +54,9 @@ object ContentLoader {
         val parts = source.list("titles").filter { it.endsWith(".yaml") }.sorted()
         if (parts.isEmpty()) return YamlTree.parseObject(main, TITLES)
         val merged = linkedMapOf<String, kotlinx.serialization.json.JsonElement>()
-        (listOf(main) + parts.map { source.read("titles/$it") }).forEachIndexed { i, text ->
-            YamlTree.parseObject(text, "titles parça ${i + 1}").forEach { (k, v) ->
-                if (k in merged) throw ContentFormatException("titles: '$k' iki kez tanımlı")
+        (listOf(TITLES to main) + parts.map { "titles/$it".let { path -> path to source.read(path) } }).forEach { (path, text) ->
+            YamlTree.parseObject(text, path).forEach { (k, v) ->
+                if (k in merged) throw ContentFormatException("$path: '$k' iki kez tanımlı")
                 merged[k] = v
             }
         }
@@ -67,17 +67,19 @@ object ContentLoader {
         val main = source.readOrNull(name)
         if (name !in MERGEABLE) return main?.let { YamlTree.parseObject(it, name) }
         val dir = name.removeSuffix(".yaml")
-        val parts = listOfNotNull(main) + source.list(dir).filter { it.endsWith(".yaml") }.sorted().map { source.read("$dir/$it") }
+        // (yol, metin) çiftleri: sözdizimi hatası hangi parçada olduğunu söyler.
+        val parts = listOfNotNull(main?.let { name to it }) +
+            source.list(dir).filter { it.endsWith(".yaml") }.sorted().map { "$dir/$it".let { path -> path to source.read(path) } }
         if (parts.isEmpty()) return null
-        if (parts.size == 1) return YamlTree.parseObject(parts.first(), name)
+        if (parts.size == 1) return parts.first().let { (path, text) -> YamlTree.parseObject(text, path) }
         val merged = mutableMapOf<String, MutableMap<String, kotlinx.serialization.json.JsonElement>>()
-        parts.forEachIndexed { i, text ->
-            YamlTree.parseObject(text, "$dir parça ${i + 1}").forEach { (top, v) ->
+        parts.forEach { (path, text) ->
+            YamlTree.parseObject(text, path).forEach { (top, v) ->
                 val group = merged.getOrPut(top) { linkedMapOf() }
                 val obj = v as? kotlinx.serialization.json.JsonObject
-                    ?: throw ContentFormatException("$dir: parçalanmış dosyada '$top' bir eşlem olmalı (liste birleştirilemez)")
+                    ?: throw ContentFormatException("$path: parçalanmış dosyada '$top' bir eşlem olmalı (liste birleştirilemez)")
                 obj.forEach { (k, x) ->
-                    if (k in group) throw ContentFormatException("$dir: '$k' iki kez tanımlı")
+                    if (k in group) throw ContentFormatException("$path: '$k' iki kez tanımlı")
                     group[k] = x
                 }
             }
@@ -87,19 +89,24 @@ object ContentLoader {
 
     /** Tüm YAML kaynaklarını (paralel olarak) [ContentBundle] ağaçlarına çevirir. */
     fun loadBundle(source: ContentSource): ContentBundle {
-        val storyTexts = source.list(STORY_DIR)
-            .filter { it.endsWith(".yaml") }
-            .sorted()
-            .map { source.read("$STORY_DIR/$it") }
-        val eventTexts = source.list(EVENTS_DIR).filter { it.endsWith(".yaml") }.sorted().map { source.read("$EVENTS_DIR/$it") }
-        val npcTexts = source.list(NPCS_DIR).filter { it.endsWith(".yaml") }.sorted().map { source.read("$NPCS_DIR/$it") }
-        val stories = ContentParser.parallelMap(storyTexts) { YamlTree.parseObject(it, "hikaye") }
-        val events = ContentParser.parallelMap(eventTexts) { YamlTree.parseObject(it, "olaylar") }
-        val npcs = ContentParser.parallelMap(npcTexts) { YamlTree.parseObject(it, "npc") }
+        // (yol, metin) çiftleri: hata iletisi dosyayı adıyla söyler (ör. `events/40_ana_yay.yaml`).
+        fun texts(dir: String): List<Pair<String, String>> =
+            source.list(dir).filter { it.endsWith(".yaml") }.sorted().map { "$dir/$it".let { path -> path to source.read(path) } }
+        val storyTexts = texts(STORY_DIR)
+        val eventTexts = texts(EVENTS_DIR)
+        val npcTexts = texts(NPCS_DIR)
+        // Üç klasör tek seferde paralel ayrıştırılır.
+        val trees = ContentParser.parallelMap(storyTexts + eventTexts + npcTexts) { (path, text) -> YamlTree.parseObject(text, path) }
+        val stories = trees.subList(0, storyTexts.size)
+        val events = trees.subList(storyTexts.size, storyTexts.size + eventTexts.size)
+        val npcs = trees.subList(storyTexts.size + eventTexts.size, trees.size)
         val names = YamlTree.parseObject(source.read(NAMES), NAMES)
         val titles = mergedTitlesObject(source)
         val files = SYSTEM_FILES.mapNotNull { name -> mergedFileObject(source, name)?.let { name to it } }.toMap()
-        return ContentBundle(stories, names, titles, files, events, npcs)
+        return ContentBundle(
+            stories, names, titles, files, events, npcs,
+            storyNames = storyTexts.map { it.first }, eventNames = eventTexts.map { it.first }, npcNames = npcTexts.map { it.first },
+        )
     }
 
     fun load(source: ContentSource): Content = ContentParser.loadTrees(loadBundle(source))

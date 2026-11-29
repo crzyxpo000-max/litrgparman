@@ -7,6 +7,8 @@ import com.yukselis.engine.content.ContentSource
 import com.yukselis.engine.i18n.Lang
 import com.yukselis.engine.save.SaveStorage
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.util.Locale
 
 /** content/ klasörü APK'ya assets olarak girer (app/build.gradle.kts → assets.srcDirs). */
@@ -17,28 +19,56 @@ class AssetContentSource(private val assets: AssetManager) : ContentSource {
     override fun list(dir: String): List<String> = assets.list(dir)?.toList() ?: emptyList()
 }
 
-/** Kayıtlar uygulamanın özel depolamasında, files/saves/<slot>.json olarak durur. */
+/**
+ * Kayıtlar uygulamanın özel depolamasında, files/saves/<slot>.json olarak durur.
+ *
+ * Yazma atomiktir: önce geçici dosyaya yazılır, veri diske indirilir (`fd.sync()`), sonra hedefin üstüne taşınır.
+ * Taşıma başarısız olursa hedefe doğrudan yazılmaz (yarım dosya bırakmamak için); hata yükselir, eski kayıt durur.
+ */
 class FileSaveStorage(private val dir: File) : SaveStorage {
     init {
         dir.mkdirs()
+        // Yarıda kalmış yazmalardan artan geçici dosyalar (süreç yazarken öldüyse).
+        dir.listFiles { f -> f.name.endsWith(TMP_SUFFIX) }?.forEach { it.delete() }
     }
 
     private fun file(name: String) = File(dir, "$name.json")
 
-    override fun read(name: String): String? = file(name).takeIf { it.exists() }?.readText(Charsets.UTF_8)
+    override fun read(name: String): String? = try {
+        file(name).takeIf { it.exists() }?.readText(Charsets.UTF_8)
+    } catch (_: IOException) {
+        null
+    }
 
     override fun write(name: String, data: String) {
-        // Önce geçici dosyaya yaz, sonra yerine taşı: yazma yarıda kalırsa eski kayıt bozulmaz.
-        val tmp = File(dir, "$name.json.tmp")
-        tmp.writeText(data, Charsets.UTF_8)
-        if (!tmp.renameTo(file(name))) {
-            file(name).writeText(data, Charsets.UTF_8)
+        val tmp = File(dir, "$name.json$TMP_SUFFIX")
+        try {
+            FileOutputStream(tmp).use { out ->
+                out.write(data.toByteArray(Charsets.UTF_8))
+                out.flush()
+                // Taşımadan önce veri diskte olmalı: yoksa güç kesintisinde yeni ad boş/yarım dosyayı gösterebilir.
+                out.fd.sync()
+            }
+            if (!tmp.renameTo(file(name))) throw IOException("Kayıt yerine taşınamadı: $name")
+        } catch (e: IOException) {
             tmp.delete()
+            throw e
         }
     }
 
     override fun delete(name: String) {
         file(name).delete()
+    }
+
+    /** Tek bir yeniden adlandırma: içerik okunmaz. Kaynak yoksa hiçbir şey yapmaz. */
+    override fun rename(from: String, to: String) {
+        val source = file(from)
+        if (!source.exists()) return
+        if (!source.renameTo(file(to))) throw IOException("Kayıt taşınamadı: $from → $to")
+    }
+
+    private companion object {
+        const val TMP_SUFFIX = ".tmp"
     }
 }
 

@@ -97,7 +97,8 @@ class HazirlikTest {
         // Görev biter (kuyruk boş): üsse dönülür, oyuncunun ilk eyleminden sonra operasyon başlar.
         s = engine.world.enterHub(s).state
         assertNull(s.mission)
-        s = engine.hubAction(s, HubAction.Rest, lang).state
+        // (Kaçan Günlük Görev'in Ceza Bölgesi zara bağlıdır; bu test onu ölçmüyor.)
+        s = engine.hubAction(s.copy(penaltyPending = false), HubAction.Rest, lang).state
         assertEquals(MissionKind.OPERATION, s.mission?.kind)
         // Keşif görevi ise operasyon günü üsse çağrılır.
         val explore = chapter4(39).copy(mission = Mission(MissionKind.EXPLORE, "sanayi", emptyList(), 39), region = "sanayi")

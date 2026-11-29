@@ -124,7 +124,27 @@ data class DailyQuest(
 )
 
 /** Oyuncunun geçtiği sahne ve yaptığı seçim; hikaye akışını yeniden çizmek için kullanılır. */
-data class HistoryEntry(val sceneId: String, val choiceId: String, val focus: String? = null)
+data class HistoryEntry(
+    val sceneId: String,
+    val choiceId: String,
+    val focus: String? = null,
+    /**
+     * Seçim anında oyuncunun gördüğü koşullu parçalar. null = bilinmiyor (eski kayıt): geçmiş, eskisi gibi şimdiki
+     * duruma göre çizilir.
+     */
+    val shown: ShownParts? = null,
+)
+
+/**
+ * Bir sahnenin seçim anında görünen parçaları: sahne tanımındaki sıra numaraları (`paragraflar`, `sezgiler`,
+ * `bildirimler`). Geçmiş bunlarla çizilir ki sonradan değişen bayraklar (seçimin kendi koyduğu bayrak, susturulan
+ * Yankı) eski sahnelerin metnini geriye dönük değiştirmesin.
+ */
+data class ShownParts(
+    val paragraphs: List<Int> = emptyList(),
+    val insights: List<Int> = emptyList(),
+    val notices: List<Int> = emptyList(),
+)
 
 /**
  * Tek doğruluk kaynağı. Değişmezdir: her değişiklik yeni bir kopya üretir.

@@ -174,7 +174,8 @@ fun CombatScreen(
 
         // Günlük (düzyazı; sayılar isteğe bağlı)
         val listState = rememberLazyListState()
-        LaunchedEffect(combat.log.size, notices.size) { listState.animateScrollToItem((combat.log.size + notices.size - 1).coerceAtLeast(0)) }
+        // Günlük 40 satırda tavanlanır: boyut değil içerik anahtar olur, yoksa uzun savaşta kaydırma durur.
+        LaunchedEffect(combat.log, combat.round, notices.size) { listState.animateScrollToItem((combat.log.size + notices.size - 1).coerceAtLeast(0)) }
         LazyColumn(
             state = listState,
             contentPadding = PaddingValues(vertical = 8.dp),
@@ -199,7 +200,7 @@ fun CombatScreen(
             else -> ActionGrid(
                 combat = combat,
                 auto = auto,
-                targetIntelligent = targetEnemy?.intelligent == true,
+                targetIntelligent = targetEnemy?.talkable == true,
                 skillHighlight = skillWeakMatch,
                 envHighlight = envWeakMatch,
                 onAttack = { onAction(CombatAction.Attack(target)) },
@@ -452,7 +453,7 @@ private fun ActionGrid(
             add { m -> GridButton(R.string.action_environment, enabled && combat.environment.any { !it.used }, m, accent = envHighlight) { onPick(Picker.ENV) } }
             if (targetIntelligent) add { m -> GridButton(R.string.action_talk, enabled, m) { onPick(Picker.TALK) } }
             add { m -> GridButton(R.string.action_item, enabled && combat.items.isNotEmpty() && !combat.minorUsed, m) { onPick(Picker.ITEM) } }
-            add { m -> GridButton(R.string.action_flee, enabled, m, onClick = onFlee) }
+            if (combat.canFlee) add { m -> GridButton(R.string.action_flee, enabled, m, onClick = onFlee) }
             add { m -> GridButton(if (auto) R.string.auto_stop else R.string.auto_turn, true, m, onClick = onToggleAuto) }
         }
         Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 4.dp)) {
@@ -474,7 +475,7 @@ private fun ActionGrid(
         add { m -> GridButton(R.string.action_analyze, enabled, m, onClick = onAnalyze) }
         if (targetIntelligent) add { m -> GridButton(R.string.action_talk, enabled, m) { onPick(Picker.TALK) } }
         if (combat.items.isNotEmpty() && !combat.minorUsed) add { m -> GridButton(R.string.action_item, enabled, m) { onPick(Picker.ITEM) } }
-        add { m -> GridButton(R.string.action_flee, enabled, m, onClick = onFlee) }
+        if (combat.canFlee) add { m -> GridButton(R.string.action_flee, enabled, m, onClick = onFlee) }
         add { m -> GridButton(if (auto) R.string.auto_stop else R.string.auto_turn, true, m, onClick = onToggleAuto) }
     }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 4.dp)) {

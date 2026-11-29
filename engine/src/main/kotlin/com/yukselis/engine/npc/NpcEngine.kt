@@ -210,11 +210,17 @@ class NpcEngine(private val content: Content, private val effects: EffectApplier
         return EffectApplier.Result(s, listOf(Notice(NoticeKind.COMPANION, texts.formatL("yoldas_katildi", "npc" to name(id)))))
     }
 
+    /**
+     * Yoldaş gruptan ayrılır; `gone` ise NPC şehirden de gider. Ölmüş ya da zaten gitmiş NPC'ye dokunulmaz;
+     * "[Yoldaş ayrıldı]" satırı yalnız gerçekten yoldaş olan biri ayrılınca çıkar.
+     */
     fun leave(state: WorldState, id: String, gone: Boolean = false): EffectApplier.Result {
         val npc = state.npcs[id] ?: return r(state)
+        if (!npc.alive || (gone && npc.status == NpcStatus.GONE && !npc.companion)) return r(state)
         if (!npc.companion && !gone) return r(state)
-        val s = update(state, id) { it.copy(companion = false, status = if (gone && it.alive) NpcStatus.GONE else it.status) }
-        return EffectApplier.Result(s, listOf(Notice(NoticeKind.WARNING, texts.formatL("yoldas_ayrildi", "npc" to name(id)))))
+        val s = update(state, id) { it.copy(companion = false, status = if (gone) NpcStatus.GONE else it.status) }
+        val notices = if (npc.companion) listOf(Notice(NoticeKind.WARNING, texts.formatL("yoldas_ayrildi", "npc" to name(id)))) else emptyList()
+        return EffectApplier.Result(s, notices)
     }
 
     fun setFaction(state: WorldState, id: String, faction: String): EffectApplier.Result {
@@ -343,6 +349,8 @@ class NpcEngine(private val content: Content, private val effects: EffectApplier
         val notices = mutableListOf<Notice>()
         val witnesses = present(state).toSet() + state.npcs.values.filter { it.known && it.alive && content.npcs[it.id]?.ranked == true }.map { it.id }
         for (id in witnesses.sorted()) {
+            // Bedensiz ses (Yankı) her şeyi "görür" ama ilişkisi yalnız yazılmış içerikle değişir (bkz. interpret).
+            if (content.npcs[id]?.presentWhen != null) continue
             val p = personality(s, id)
             val change = mapOf(
                 RelAxis.RESPECT to (2 * gap).coerceAtMost(20),
@@ -485,8 +493,9 @@ class NpcEngine(private val content: Content, private val effects: EffectApplier
                     notices += Notice(NoticeKind.WARNING, texts.formatL("npc_ilk_unvan", "npc" to fullName(def.id), "title" to content.titles.getValue(fc.title).name))
                 }
             }
-            // 5. Söylenen yalanlar şüpheciliğe göre ortaya çıkar.
-            val lie = s.npcs[def.id]?.memories?.firstOrNull { it.id.startsWith(Memory.LIE_PREFIX) }
+            // 5. Söylenen yalanlar şüpheciliğe göre ortaya çıkar. Şehirden giden NPC yüzleşmeye gelmez: yalanı durur,
+            // dönerse (yeniden katılırsa) yine ortaya çıkabilir.
+            val lie = s.npcs[def.id]?.takeIf { it.status == NpcStatus.ACTIVE }?.memories?.firstOrNull { it.id.startsWith(Memory.LIE_PREFIX) }
             // RNG durumu her alt çağrıda ileri taşınır (aynı sayı iki kez kullanılmasın).
             val rng = Rng(s.rngState)
             val surfaced = lie != null && rng.chance(personality(s, def.id)[Trait.SKEPTICISM] * LIE_CHANCE_PER_POINT)

@@ -14,6 +14,8 @@ import com.yukselis.engine.system.Affinity
 import com.yukselis.engine.system.ClassKind
 import com.yukselis.engine.system.Grade
 import com.yukselis.engine.system.ItemType
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import java.io.File
 import kotlin.system.exitProcess
 
@@ -27,7 +29,7 @@ object ContentValidator {
     /** Günlük Görev türleri; `gunluk` etkisi de bunlardan birini kullanmalı. */
     val DAILY_KINDS = setOf("antrenman", "kesif", "savas", "kapi")
 
-    fun validate(content: Content): List<String> {
+    fun validate(content: Content, usage: FlagUsage = flagUsage(content)): List<String> {
         val problems = mutableListOf<String>()
         val resolver = TokenResolver(content.names)
 
@@ -108,6 +110,14 @@ object ContentValidator {
                 is Effect.PlantSeed -> {
                     if (e.eventId !in content.events) problems += "$where: tohumun hedeflediği olay yok '${e.eventId}'"
                     if (e.maxDelay < e.minDelay || e.minDelay < 0) problems += "$where: tohum gecikmesi geçersiz"
+                    // Koşul ham metin olarak saklanır; burada çözülüp başvuruları denetlenir (yoksa tohum sessizce hiç doğmaz).
+                    e.condition?.let { raw ->
+                        try {
+                            checkCondition(seedCondition(raw, content), "$where tohum.kosul")
+                        } catch (ex: ContentFormatException) {
+                            problems += "$where tohum.kosul: ${ex.message}"
+                        }
+                    }
                 }
                 is Effect.Feat -> if (e.featId !in content.feats) problems += "$where: tanımsız başarı '${e.featId}'"
                 is Effect.SetQuest -> if (e.questId !in content.quests) problems += "$where: tanımsız görev '${e.questId}'"
@@ -283,6 +293,7 @@ object ContentValidator {
             checkText(a.title, "uyanış ${a.id}.baslik")
             a.lines.forEach { checkText(it, "uyanış ${a.id}.satir") }
             checkCondition(a.condition, "uyanış ${a.id}")
+            a.lineConditions.forEachIndexed { i, c -> checkCondition(c, "uyanış ${a.id} satır ${i + 1}") }
             a.effects.forEach { checkEffect(it, "uyanış ${a.id}") }
         }
 
@@ -451,7 +462,6 @@ object ContentValidator {
         content.factionValues.keys.forEach { if (it !in content.factions) problems += "fraksiyon $it: değerler tanımsız fraksiyon için" }
 
         // ---- Bayrak kaydı: her bayrak flags.yaml'da tanımlı olmalı ----
-        val usage = flagUsage(content)
         (usage.read + usage.written).filterNot { isEngineFlag(it) }.toSortedSet().forEach { f ->
             if (f !in content.flags) problems += "bayrak '$f': flags.yaml'da tanımlı değil"
         }
@@ -486,6 +496,7 @@ object ContentValidator {
             }
             scene.notices.forEachIndexed { i, n ->
                 checkText(n.notice.title, "$at bildirim ${i + 1} başlık")
+                checkCondition(n.condition, "$at bildirim ${i + 1}")
                 n.notice.lines.forEachIndexed { j, line -> checkText(line, "$at bildirim ${i + 1} satır ${j + 1}") }
             }
             if (!scene.isEnding && scene.choices.isEmpty()) problems += "$at: son sahne değil ama seçeneği yok"
@@ -603,6 +614,19 @@ private val ENGINE_FLAGS = setOf(
     com.yukselis.engine.story.StoryEngine.NG_PLUS_FLAG,
 )
 
+/**
+ * Tohum koşulunu çözer. Ham metin ayrıştırıcının `JsonObject.toString()` çıktısıdır (JSON), bu yüzden YAML ayrıştırıcısı
+ * değil [Json.parseToJsonElement] kullanılır. Bozuksa [ContentFormatException].
+ */
+internal fun seedCondition(raw: String, content: Content): Condition {
+    val tree = try {
+        Json.parseToJsonElement(raw)
+    } catch (e: Exception) {
+        throw ContentFormatException("okunamadı: ${e.message}")
+    }
+    return ContentParser.condition(tree as? JsonObject ?: throw ContentFormatException("eşlem (map) bekleniyordu"), content.endings)
+}
+
 fun flagUsage(content: Content): FlagUsage {
     val read = mutableSetOf<String>()
     val written = mutableSetOf<String>()
@@ -619,9 +643,8 @@ fun flagUsage(content: Content): FlagUsage {
         when (e) {
             is Effect.SetFlag -> written += e.flag
             is Effect.ClearFlag -> written += e.flag
-            is Effect.PlantSeed -> e.condition?.let { raw ->
-                runCatching { cond(ContentParser.condition(YamlTree.parseObject(raw, "tohum"), content.endings)) }
-            }
+            // Bozuk koşul burada yutulur; `validate` aynı koşulu hata olarak raporlar.
+            is Effect.PlantSeed -> e.condition?.let { raw -> runCatching { cond(seedCondition(raw, content)) } }
             else -> Unit
         }
     }
@@ -649,9 +672,8 @@ fun flagUsage(content: Content): FlagUsage {
 }
 
 /** Hata olmayan ama bakılması gereken içerik sorunları. */
-fun contentWarnings(content: Content): List<String> {
+fun contentWarnings(content: Content, usage: FlagUsage = flagUsage(content)): List<String> {
     val warnings = mutableListOf<String>()
-    val usage = flagUsage(content)
     content.flags.keys.sorted().forEach { f ->
         if (f !in usage.written && !isEngineFlag(f)) warnings += "bayrak '$f': hiçbir yerde set edilmiyor"
         if (f !in usage.read && f !in usage.written) warnings += "bayrak '$f': hiç kullanılmıyor"
@@ -747,12 +769,18 @@ private fun eventScenes(content: Content, entry: String): Set<String> {
 /** Gradle: ./gradlew :engine:validateContent */
 fun main(args: Array<String>) {
     val dir = File(args.firstOrNull() ?: "content")
+    // İçerik bir kez yüklenir, bayrak kullanımı bir kez hesaplanır (bu araç her YAML düzenlemesinde kancadan çalışır).
+    var warnings = emptyList<String>()
     val problems = try {
-        ContentValidator.validate(ContentLoader.load(DirectoryContentSource(dir)))
+        val content = ContentLoader.load(DirectoryContentSource(dir))
+        val usage = flagUsage(content)
+        ContentValidator.validate(content, usage).also { if (it.isEmpty()) warnings = contentWarnings(content, usage) }
     } catch (e: ContentFormatException) {
         listOf("Biçim hatası: ${e.message}")
+    } catch (e: RuntimeException) {
+        // Ayrıştırıcının öngörmediği bir biçim: yığın izi yerine tek satır.
+        listOf("Biçim hatası: beklenmeyen içerik yapısı (${e::class.simpleName}: ${e.message})")
     }
-    val warnings = if (problems.isEmpty()) contentWarnings(ContentLoader.load(DirectoryContentSource(dir))) else emptyList()
     warnings.forEach { println("⚠ $it") }
     if (problems.isEmpty()) {
         println("İçerik geçerli: ${dir.absolutePath}" + if (warnings.isNotEmpty()) " (${warnings.size} uyarı)" else "")

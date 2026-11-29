@@ -61,18 +61,22 @@ import com.yukselis.engine.system.Stats
 import com.yukselis.engine.system.StatusApplication
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 
-class ContentFormatException(message: String) : RuntimeException(message)
+open class ContentFormatException(message: String) : RuntimeException(message)
+
+/**
+ * Yeri henüz bilinmeyen biçim hatası (eşlem yerine metin, okunamayan sayı, bilinmeyen koşul…). Ayrıştırıcı içinde en
+ * yakın sahne/olay/tanım sarmalayıcısı bunu yer bilgisiyle düz [ContentFormatException]'a çevirir.
+ */
+internal class ShapeException(message: String) : ContentFormatException(message)
 
 /**
  * content/ altındaki YAML dosyalarını okur. Anahtarlar Türkçe ASCII'dir (GDD: Teknik mimari).
@@ -103,44 +107,37 @@ object ContentParser {
 
     data class StoryFile(val start: String?, val scenes: List<Scene>)
 
-    /** Sırayı koruyan paralel dönüşüm; hata, ayrıştırıcının kendi istisnasıyla çıkar. */
+    /**
+     * Sırayı koruyan paralel dönüşüm; hata, ayrıştırıcının kendi istisnasıyla çıkar.
+     * Tek bir ortak havuz kullanılır (yük başına üç çağrı için üç kez iş parçacığı kurup yıkmak yerine). İş parçacıkları
+     * arka plan (daemon) türündedir ve boşta kalınca kendiliğinden kapanır: Android'de (önbellekten yükleme de buradan
+     * geçer) ve Gradle JVM'inde geride iş parçacığı bırakmaz, kapatma çağrısı gerekmez.
+     */
     internal fun <T, R> parallelMap(items: List<T>, f: (T) -> R): List<R> {
-        val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, MAX_PARSE_THREADS)
-        if (items.size < 2 || threads < 2) return items.map(f)
-        val pool = java.util.concurrent.Executors.newFixedThreadPool(threads)
-        try {
-            val futures = items.map { item -> pool.submit(java.util.concurrent.Callable { f(item) }) }
-            return futures.map { fut ->
-                try {
-                    fut.get()
-                } catch (e: java.util.concurrent.ExecutionException) {
-                    throw e.cause ?: e
-                }
+        // Havuz iş parçacığından gelen iç içe çağrı kuyruğu kilitlemesin: sırayla çalışır.
+        if (items.size < 2 || PARSE_THREADS < 2 || Thread.currentThread().name.startsWith(PARSE_THREAD_PREFIX)) return items.map(f)
+        val futures = items.map { item -> parsePool.submit(java.util.concurrent.Callable { f(item) }) }
+        return futures.map { fut ->
+            try {
+                fut.get()
+            } catch (e: java.util.concurrent.ExecutionException) {
+                throw e.cause ?: e
             }
-        } finally {
-            pool.shutdown()
         }
     }
 
     private const val MAX_PARSE_THREADS = 4
+    private const val PARSE_THREAD_PREFIX = "content-parse-"
+    private const val PARSE_IDLE_SECONDS = 5L
+    private val PARSE_THREADS = Runtime.getRuntime().availableProcessors().coerceIn(1, MAX_PARSE_THREADS)
 
-    fun load(
-        storyFiles: List<String>,
-        namesJson: String,
-        titlesJson: String,
-        files: Map<String, String> = emptyMap(),
-        eventFiles: List<String> = emptyList(),
-        npcFiles: List<String> = emptyList(),
-    ): Content {
-        val bundle = ContentBundle(
-            stories = parallelMap(storyFiles) { YamlTree.parseObject(it, "hikaye") },
-            names = YamlTree.parseObject(namesJson, "names.yaml"),
-            titles = YamlTree.parseObject(titlesJson, "titles.yaml"),
-            files = files.mapValues { (name, text) -> parse(text, name) },
-            events = parallelMap(eventFiles) { YamlTree.parseObject(it, "olaylar") },
-            npcs = parallelMap(npcFiles) { YamlTree.parseObject(it, "npc") },
-        )
-        return loadTrees(bundle)
+    private val parsePool: java.util.concurrent.ExecutorService by lazy {
+        val counter = java.util.concurrent.atomic.AtomicInteger()
+        java.util.concurrent.ThreadPoolExecutor(
+            PARSE_THREADS, PARSE_THREADS, PARSE_IDLE_SECONDS, java.util.concurrent.TimeUnit.SECONDS,
+            java.util.concurrent.LinkedBlockingQueue(),
+        ) { r -> Thread(r, PARSE_THREAD_PREFIX + counter.incrementAndGet()).apply { isDaemon = true } }
+            .apply { allowCoreThreadTimeOut(true) }
     }
 
     /** Önceden ayrıştırılmış [JsonObject] ağaçlarından (YAML ya da [ContentCache]) [Content] kurar. */
@@ -148,8 +145,11 @@ object ContentParser {
         // Sonlar tablosu olaylardan önce kurulur: `son_uygun` koşulları ona bağlanır, tablo sonra doldurulur.
         val endingTable = EndingTable()
         EndingTable.current = endingTable
-        val stories = parallelMap(bundle.stories) { parseStory(it) }
-        val eventPacks = parallelMap(bundle.events) { parseEvents(it) }
+        // Dosya adı biliniyorsa (YAML'dan yükleme) biçim hatasının başına yazılır.
+        fun <R> perFile(trees: List<JsonObject>, names: List<String>, f: (JsonObject) -> R): List<R> =
+            parallelMap(trees.indices.toList()) { i -> inFile(names.getOrNull(i)) { at("kök") { f(trees[i]) } } }
+        val stories = perFile(bundle.stories, bundle.storyNames) { parseStory(it) }
+        val eventPacks = perFile(bundle.events, bundle.eventNames) { parseEvents(it) }
         val scenes = stories.flatMap { it.scenes } + eventPacks.flatMap { it.second }
         val duplicates = scenes.groupBy { it.id }.filterValues { it.size > 1 }.keys
         if (duplicates.isNotEmpty()) throw ContentFormatException("Aynı kimliğe sahip sahneler: $duplicates")
@@ -157,11 +157,17 @@ object ContentParser {
             ?: throw ContentFormatException("Tam olarak bir 'baslangic' sahnesi tanımlanmalı")
         fun obj(name: String): JsonObject? = bundle.files[name]
 
-        val skillsRoot = obj(SKILLS)
-        val profRoot = obj(PROFESSIONS)
-        val names = NameRegistry(parseNames(bundle.names))
-        val texts = SystemTexts(obj(SYSTEM)?.map { (k, v) -> k to ltext(v, "system.$k") }?.toMap() ?: emptyMap())
-        val npcs = parallelMap(bundle.npcs) { parseNpc(it) }.also { list ->
+        /** Bir sistem dosyasının tamamı: hata dosya adıyla çıkar. */
+        fun <R> file(name: String, f: (JsonObject) -> R): R? = obj(name)?.let { root -> inFile(name) { at("kök") { f(root) } } }
+
+        /** `dosya.yaml` içindeki `anahtar: { kimlik: {…} }` tanımları; hata dosya adı ve kimlikle çıkar. */
+        fun <R> defs(name: String, key: String, f: (String, JsonObject) -> R): List<R>? = obj(name)?.let { root ->
+            inFile(name) { at(key) { root.objectOf(key).map { (id, v) -> at("$key.$id") { f(id, v.jsonObject) } } } }
+        }
+
+        val names = NameRegistry(inFile(ContentLoader.NAMES) { at("kök") { parseNames(bundle.names) } })
+        val texts = SystemTexts(file(SYSTEM) { root -> root.map { (k, v) -> k to ltext(v, "system.$k") }.toMap() } ?: emptyMap())
+        val npcs = perFile(bundle.npcs, bundle.npcNames) { parseNpc(it) }.also { list ->
             val dup = list.groupBy { it.id }.filterValues { it.size > 1 }.keys
             if (dup.isNotEmpty()) throw ContentFormatException("Aynı kimliğe sahip NPC'ler: $dup")
         }.associateBy { it.id }
@@ -172,63 +178,59 @@ object ContentParser {
             val qid = com.yukselis.engine.npc.NpcEngine.PERSONAL_QUEST_PREFIX + d.id
             qid to QuestDef(qid, texts.formatL("kisisel_gorev_ad", "npc" to short), goal)
         }
-        val factionsRoot = obj(FACTIONS)?.objectOf("fraksiyonlar")
-        obj(ENDINGS)?.let { fillEndings(endingTable, it) }
+        file(ENDINGS) { fillEndings(endingTable, it) }
         return Content(
             endings = endingTable,
-            tower = obj(TOWER)?.let { (it["kule"] as? JsonObject)?.let(::parseTower) },
-            chapters = obj(CHAPTERS)?.let(::parseChapters) ?: ChapterTable(),
-            paths = obj(ESSENCES)?.objectOf("yollar")?.map { (id, v) ->
-                val o = v.jsonObject
+            tower = file(TOWER) { it.child("kule")?.let(::parseTower) },
+            chapters = file(CHAPTERS, ::parseChapters) ?: ChapterTable(),
+            paths = defs(ESSENCES, "yollar") { id, o ->
                 PathDef(id, ltext(o["ad"], "$id.ad"), ltext(o["aciklama"], "$id.aciklama"), o.strings("ozler"))
             }?.associateBy { it.id } ?: emptyMap(),
             scenes = scenes.associateBy { it.id },
             names = names,
-            titles = parseTitles(bundle.titles).associateBy { it.id },
+            titles = inFile(ContentLoader.TITLES) { at("kök") { parseTitles(bundle.titles) } }.associateBy { it.id },
             startScene = start,
-            classes = obj(CLASSES)?.objectOf("siniflar")?.map { (id, v) -> parseClass(id, v.jsonObject) }?.associateBy { it.id } ?: emptyMap(),
-            skills = skillsRoot?.objectOf("yetenekler")?.map { (id, v) -> parseSkill(id, v.jsonObject) }?.associateBy { it.id } ?: emptyMap(),
-            fusions = skillsRoot?.array("kaynastirma")?.map { parseFusion(it.jsonObject) } ?: emptyList(),
-            items = obj(ITEMS)?.objectOf("esyalar")?.map { (id, v) -> parseItem(id, v.jsonObject) }?.associateBy { it.id } ?: emptyMap(),
-            professions = profRoot?.objectOf("meslekler")?.map { (id, v) ->
-                val o = v.jsonObject
+            classes = defs(CLASSES, "siniflar", ::parseClass)?.associateBy { it.id } ?: emptyMap(),
+            skills = defs(SKILLS, "yetenekler", ::parseSkill)?.associateBy { it.id } ?: emptyMap(),
+            fusions = file(SKILLS) { root -> at("kaynastirma") { root.array("kaynastirma").map { parseFusion(it.jsonObject) } } } ?: emptyList(),
+            items = defs(ITEMS, "esyalar", ::parseItem)?.associateBy { it.id } ?: emptyMap(),
+            professions = defs(PROFESSIONS, "meslekler") { id, o ->
                 ProfessionDef(id, ltext(o["ad"], "$id.ad"), ltext(o["aciklama"], "$id.aciklama"))
             }?.associateBy { it.id } ?: emptyMap(),
-            recipes = profRoot?.objectOf("tarifler")?.map { (id, v) -> parseRecipe(id, v.jsonObject) }?.associateBy { it.id } ?: emptyMap(),
-            essences = obj(ESSENCES)?.objectOf("ozler")?.map { (id, v) ->
-                val o = v.jsonObject
+            recipes = defs(PROFESSIONS, "tarifler", ::parseRecipe)?.associateBy { it.id } ?: emptyMap(),
+            essences = defs(ESSENCES, "ozler") { id, o ->
                 EssenceDef(id, ltext(o["ad"], "$id.ad"), ltext(o["aciklama"], "$id.aciklama"))
             }?.associateBy { it.id } ?: emptyMap(),
-            dailyTemplates = obj(DAILY)?.objectOf("gunluk")?.map { (id, v) -> parseDaily(id, v.jsonObject) }?.associateBy { it.id } ?: emptyMap(),
-            enemies = obj(ENEMIES)?.objectOf("dusmanlar")?.map { (id, v) -> parseEnemy(id, v.jsonObject) }?.associateBy { it.id } ?: emptyMap(),
-            awakenings = obj(AWAKENINGS)?.objectOf("uyanislar")?.map { (id, v) -> parseAwakening(id, v.jsonObject) } ?: emptyList(),
+            dailyTemplates = defs(DAILY, "gunluk", ::parseDaily)?.associateBy { it.id } ?: emptyMap(),
+            enemies = defs(ENEMIES, "dusmanlar", ::parseEnemy)?.associateBy { it.id } ?: emptyMap(),
+            awakenings = defs(AWAKENINGS, "uyanislar", ::parseAwakening) ?: emptyList(),
             events = eventPacks.flatMap { it.first }.also { list ->
                 val dup = list.groupBy { it.id }.filterValues { it.size > 1 }.keys
                 if (dup.isNotEmpty()) throw ContentFormatException("Aynı kimliğe sahip olaylar: $dup")
             }.associateBy { it.id },
-            regions = obj(REGIONS)?.objectOf("bolgeler")?.map { (id, v) -> parseRegion(id, v.jsonObject) }?.associateBy { it.id } ?: emptyMap(),
-            startRegion = obj(REGIONS)?.string("baslangic"),
-            factions = obj(FACTIONS)?.objectOf("fraksiyonlar")?.map { (id, v) ->
-                FactionDef(id, v.jsonObject["iliski"]?.jsonObject?.map { (k, x) -> k to x.int("$id.iliski.$k") }?.toMap() ?: emptyMap())
+            regions = defs(REGIONS, "bolgeler", ::parseRegion)?.associateBy { it.id } ?: emptyMap(),
+            startRegion = file(REGIONS) { it.string("baslangic") },
+            factions = defs(FACTIONS, "fraksiyonlar") { id, o ->
+                FactionDef(id, o.child("iliski")?.map { (k, x) -> k to x.int("$id.iliski.$k") }?.toMap() ?: emptyMap())
             }?.associateBy { it.id } ?: emptyMap(),
-            feats = obj(FEATS)?.objectOf("basarilar")?.map { (id, v) -> parseFeat(id, v.jsonObject) }?.associateBy { it.id } ?: emptyMap(),
-            quests = personalQuests + (obj(QUESTS)?.objectOf("gorevler")?.map { (id, v) ->
-                val o = v.jsonObject
+            feats = defs(FEATS, "basarilar", ::parseFeat)?.associateBy { it.id } ?: emptyMap(),
+            quests = personalQuests + (defs(QUESTS, "gorevler") { id, o ->
                 QuestDef(id, ltext(o["ad"], "$id.ad"), ltext(o["aciklama"], "$id.aciklama"))
             }?.associateBy { it.id } ?: emptyMap()),
-            factionValues = factionsRoot?.mapNotNull { (id, v) -> (v.jsonObject["degerler"] as? JsonObject)?.let { id to morality(it) } }?.toMap() ?: emptyMap(),
+            factionValues = defs(FACTIONS, "fraksiyonlar") { id, o -> o.child("degerler")?.let { id to morality(it) } }
+                ?.filterNotNull()?.toMap() ?: emptyMap(),
             npcs = npcs,
-            traits = obj(TRAITS)?.objectOf("izler")?.map { (id, v) -> parseTrait(id, v.jsonObject) }?.associateBy { it.id } ?: emptyMap(),
-            knowledge = obj(KNOWLEDGE)?.objectOf("bilgiler")?.map { (id, v) ->
-                val o = v.jsonObject
+            traits = defs(TRAITS, "izler", ::parseTrait)?.associateBy { it.id } ?: emptyMap(),
+            knowledge = defs(KNOWLEDGE, "bilgiler") { id, o ->
                 com.yukselis.engine.npc.KnowledgeDef(id, ltext(o["ad"], "$id.ad"), ltext(o["aciklama"], "$id.aciklama"), o.string("tur") ?: "soylenti")
             }?.associateBy { it.id } ?: emptyMap(),
-            army = obj(ARMY)?.objectOf("birlikler")?.map { (id, v) ->
-                val o = v.jsonObject
+            army = defs(ARMY, "birlikler") { id, o ->
                 com.yukselis.engine.npc.ArmyUnitDef(id, ltext(o["ad"], "$id.ad"), ltext(o["aciklama"], "$id.aciklama"), o.strings("egilim").map { affinity(it, "$id.egilim") }, o.int("guc") ?: 1)
             }?.associateBy { it.id } ?: emptyMap(),
-            ranking = obj(RANKING)?.let { parseRanking(it) } ?: com.yukselis.engine.npc.RankingDef(),
-            flags = obj(FLAGS)?.objectOf("bayraklar")?.map { (id, v) -> id to (v.jsonPrimitive.contentOrNull ?: "") }?.toMap() ?: emptyMap(),
+            ranking = file(RANKING, ::parseRanking) ?: com.yukselis.engine.npc.RankingDef(),
+            flags = file(FLAGS) { root ->
+                at("bayraklar") { root.objectOf("bayraklar").map { (id, v) -> id to (v.jsonPrimitive.contentOrNull ?: "") }.toMap() }
+            } ?: emptyMap(),
             texts = texts,
         )
     }
@@ -243,7 +245,7 @@ object ContentParser {
 
     private fun relDeltas(o: JsonObject, where: String): Map<com.yukselis.engine.npc.RelAxis, Int> =
         o.map { (k, v) ->
-            (com.yukselis.engine.npc.RelAxis.fromKey(k) ?: throw ContentFormatException("$where: bilinmeyen ilişki ekseni '$k' (guven/saygi/korku/baglilik)")) to v.int("$where.$k")
+            (com.yukselis.engine.npc.RelAxis.fromKey(k) ?: throw ShapeException("$where: bilinmeyen ilişki ekseni '$k' (guven/saygi/korku/baglilik)")) to v.int("$where.$k")
         }.toMap()
 
     private fun ltexts(e: JsonElement?, where: String): List<LText> = when (e) {
@@ -253,13 +255,17 @@ object ContentParser {
     }
 
     fun parseNpc(o: JsonObject): com.yukselis.engine.npc.NpcDef {
-        val id = o.string("id") ?: throw ContentFormatException("NPC'de 'id' eksik")
-        val k = o["kisilik"]?.jsonObject ?: throw ContentFormatException("NPC $id: 'kisilik' eksik")
+        val id = at("NPC") { o.string("id") } ?: throw ContentFormatException("NPC'de 'id' eksik")
+        return at("NPC $id") { parseNpc(id, o) }
+    }
+
+    private fun parseNpc(id: String, o: JsonObject): com.yukselis.engine.npc.NpcDef {
+        val k = o.child("kisilik") ?: throw ContentFormatException("NPC $id: 'kisilik' eksik")
         val personality = com.yukselis.engine.npc.Personality(
             com.yukselis.engine.npc.Trait.entries.associateWith { t -> k.int(t.key) ?: throw ContentFormatException("NPC $id: kisilik.${t.key} eksik") },
         )
-        val combat = (o["savas"] as? JsonObject)?.let { c ->
-            val st = c["statlar"]?.jsonObject ?: throw ContentFormatException("NPC $id: savas.statlar eksik")
+        val combat = o.child("savas")?.let { c ->
+            val st = c.child("statlar") ?: throw ContentFormatException("NPC $id: savas.statlar eksik")
             com.yukselis.engine.npc.NpcCombat(
                 stats = Stats(Stat.entries.associateWith { s -> st.int(s.key) ?: Stats.BASE_VALUE }),
                 growth = statMap(c["artis"], "$id.savas.artis"),
@@ -274,8 +280,8 @@ object ContentParser {
             id = id,
             description = ltext(o["aciklama"], "$id.aciklama"),
             personality = personality,
-            values = (o["degerler"] as? JsonObject)?.let { morality(it) } ?: com.yukselis.engine.core.Morality(),
-            startRelation = (o["baslangic_iliski"] as? JsonObject)?.let { com.yukselis.engine.npc.Relation().plus(relDeltas(it, "$id.baslangic_iliski")) }
+            values = o.child("degerler")?.let { morality(it) } ?: com.yukselis.engine.core.Morality(),
+            startRelation = o.child("baslangic_iliski")?.let { com.yukselis.engine.npc.Relation().plus(relDeltas(it, "$id.baslangic_iliski")) }
                 ?: com.yukselis.engine.npc.Relation(),
             goals = o.array("hedefler").map { e ->
                 val g = e.jsonObject
@@ -285,18 +291,18 @@ object ContentParser {
                     priority = g.int("oncelik") ?: 1,
                     name = ltext(g["ad"], "$id.$gid.ad"),
                     days = g.int("gun") ?: 0,
-                    condition = g["kosul"]?.let { condition(it.jsonObject) },
+                    condition = g.cond("kosul"),
                     effects = g.array("etkiler").flatMap { effects(it.jsonObject, "NPC $id.$gid") },
                 )
             },
-            affinity = o["egilim"]?.jsonObject?.map { (a, v) -> affinity(a, "$id.egilim") to v.int("$id.egilim.$a") }?.toMap() ?: emptyMap(),
+            affinity = o.child("egilim")?.map { (a, v) -> affinity(a, "$id.egilim") to v.int("$id.egilim.$a") }?.toMap() ?: emptyMap(),
             startLevel = o.int("seviye") ?: 1,
             growthRate = o.double("hiz") ?: 1.0,
             faction = o.string("fraksiyon"),
             canJoin = o.bool("yoldas"),
             ranked = o.bool("siralama"),
             knownAtStart = o.bool("bilinen"),
-            presentWhen = o["yaninda"]?.let { condition(it.jsonObject) },
+            presentWhen = o.cond("yaninda"),
             combat = combat,
             arcNodes = o.strings("yay_dugumleri"),
             firstClaims = o.array("ilk_unvanlar").map { e ->
@@ -306,12 +312,12 @@ object ContentParser {
                     level = f.int("seviye") ?: throw ContentFormatException("NPC $id: ilk_unvanlar.seviye eksik"),
                 )
             },
-            opinions = o["gorusler"]?.jsonObject?.map { (key, v) -> key to ltexts(v, "$id.gorusler.$key") }?.toMap() ?: emptyMap(),
-            powerLines = o["guc_tepkileri"]?.jsonObject?.map { (key, v) ->
+            opinions = o.child("gorusler")?.map { (key, v) -> key to ltexts(v, "$id.gorusler.$key") }?.toMap() ?: emptyMap(),
+            powerLines = o.child("guc_tepkileri")?.map { (key, v) ->
                 (com.yukselis.engine.npc.PowerReaction.fromKey(key) ?: throw ContentFormatException("NPC $id: bilinmeyen güç tepkisi '$key'")) to
                     ltexts(v, "$id.guc_tepkileri.$key")
             }?.toMap() ?: emptyMap(),
-            memories = o["hafizalar"]?.jsonObject?.map { (key, v) -> key to ltext(v, "$id.hafizalar.$key") }?.toMap() ?: emptyMap(),
+            memories = o.child("hafizalar")?.map { (key, v) -> key to ltext(v, "$id.hafizalar.$key") }?.toMap() ?: emptyMap(),
             personalReward = o.array("kisisel_odul").flatMap { effects(it.jsonObject, "NPC $id.kisisel_odul") },
         )
     }
@@ -323,16 +329,16 @@ object ContentParser {
         onPlayer = (o.string("hedef") ?: "oyuncu") == "oyuncu",
         statBonus = statMap(o["bonus"], "$id.bonus"),
         statPenalty = statMap(o["ceza"], "$id.ceza"),
-        personality = o["kisilik"]?.jsonObject?.map { (k, v) ->
+        personality = o.child("kisilik")?.map { (k, v) ->
             (com.yukselis.engine.npc.Trait.fromKey(k) ?: throw ContentFormatException("iz $id: bilinmeyen kişilik '$k'")) to v.int("$id.kisilik.$k")
         }?.toMap() ?: emptyMap(),
         corruption = o.int("dikkat") ?: o.int("yozlasma") ?: 0, // Paket 4: iz Dikkat artırır; eski anahtar da okunur
     )
 
     private fun parseRanking(o: JsonObject): com.yukselis.engine.npc.RankingDef {
-        val h = o["avcilar"] as? JsonObject
-        val lv = h?.get("seviye") as? JsonObject
-        val rate = h?.get("hiz") as? JsonObject
+        val h = o.child("avcilar")
+        val lv = h?.child("seviye")
+        val rate = h?.child("hiz")
         return com.yukselis.engine.npc.RankingDef(
             firstNames = h?.array("adlar")?.map { ltext(it, "ranking.adlar") } ?: emptyList(),
             lastNames = h?.array("soyadlar")?.map { ltext(it, "ranking.soyadlar") } ?: emptyList(),
@@ -351,41 +357,39 @@ object ContentParser {
         )
     }
 
-    private fun parse(text: String, name: String): JsonObject = YamlTree.parseObject(text, name)
-
     /** Olay dosyası: `olaylar` listesi; her olay kendi `sahneler`ini taşır. */
-    fun parseEvents(text: String): Pair<List<EventDef>, List<Scene>> =
-        parseEvents(YamlTree.parseObject(text, "olaylar"))
-
     internal fun parseEvents(root: JsonObject): Pair<List<EventDef>, List<Scene>> {
         val events = mutableListOf<EventDef>()
         val scenes = mutableListOf<Scene>()
-        root.array("olaylar").forEach { e ->
-            val o = e.jsonObject
-            val id = o.string("id") ?: throw ContentFormatException("olayda 'id' eksik")
-            val own = o.array("sahneler").map { parseScene(it.jsonObject) }
+        root.array("olaylar").forEachIndexed { index, e ->
+            val o = at("olaylar[${index + 1}]") { e.jsonObject }
+            val id = at("olaylar[${index + 1}]") { o.string("id") } ?: throw ContentFormatException("olaylar[${index + 1}]: olayda 'id' eksik")
+            o.only("olay $id", EVENT_KEYS)
+            val own = at("olay $id") { o.array("sahneler").map { it.jsonObject } }.map { parseScene(it) }
             scenes += own
-            val gun = o["gun"] as? JsonObject
-            events += EventDef(
+            events += at("olay $id") {
+              val gun = o.child("gun")
+              EventDef(
                 id = id,
                 acts = o.ints("perde"),
                 regions = o.strings("bolge"),
                 dayMin = gun?.int("min") ?: 0,
                 dayMax = gun?.int("max") ?: Int.MAX_VALUE,
-                condition = o["kosul"]?.let { condition(it.jsonObject) },
+                condition = o.cond("kosul"),
                 weight = o.double("agirlik") ?: 1.0,
                 tags = o.strings("etiketler"),
                 tension = o.int("gerilim") ?: 2,
                 repeatable = o.bool("tekrar"),
                 npcs = o.strings("npc"),
-                mainArcDay = (o["ana_yay"] as? JsonObject)?.int("gun"),
+                mainArcDay = o.child("ana_yay")?.int("gun"),
                 card = ltext(o["kart"], "$id.kart"),
                 important = o.bool("onemli"),
                 seedOnly = o.bool("yalniz_tohum"),
                 camp = o.bool("kamp"),
                 entry = o.string("sahne") ?: own.firstOrNull()?.id ?: throw ContentFormatException("olay $id: 'sahne' eksik"),
                 location = o.strings("konum"),
-            )
+              )
+            }
         }
         return events to scenes
     }
@@ -401,19 +405,20 @@ object ContentParser {
         gateEnemies = o.strings("kapi_dusmanlari"),
         forage = o.strings("toplama"),
         lastAct = o.int("son_perde") ?: 4,
-        condition = o["kosul"]?.let { condition(it.jsonObject) },
+        condition = o.cond("kosul"),
         environment = o.string("ortam"),
     )
 
     /** `chapters.yaml`: `uslar` (perde → üs bölgesi) ve `bolumler` listesi (DECISIONS #130). */
     private fun parseChapters(o: JsonObject): ChapterTable {
-        val bases = (o["uslar"] as? JsonObject)?.map { (k, v) ->
+        val bases = o.child("uslar")?.map { (k, v) ->
             (k.toIntOrNull() ?: throw ContentFormatException("chapters.uslar: '$k' perde numarası olmalı")) to v.str(k)
         }?.toMap() ?: emptyMap()
         val list = o.array("bolumler").mapIndexed { i, e ->
-            val c = e.jsonObject
-            val no = c.int("no") ?: throw ContentFormatException("chapters.bolumler[$i]: 'no' eksik")
+            val c = at("bolumler[$i]") { e.jsonObject }
+            val no = at("bolumler[$i]") { c.int("no") } ?: throw ContentFormatException("chapters.bolumler[$i]: 'no' eksik")
             val where = "bolum $no"
+            at(where) {
             fun req(k: String) = c.int(k) ?: throw ContentFormatException("$where: '$k' eksik")
             val ops = c.array("operasyon").map { x ->
                 when (x) {
@@ -443,7 +448,7 @@ object ContentParser {
                 bottleneckDay = c.int("darbogaz_gun"),
                 overflowEffects = c.array("tasma_etkiler").flatMap { effects(it.jsonObject, "$where.tasma_etkiler") },
                 overflowText = c["tasma"]?.let { ltext(it, "$where.tasma") } ?: LText.EMPTY,
-                earlyEntry = (c["erken"] as? JsonPrimitive)?.booleanOrNull ?: true,
+                earlyEntry = c.boolOrNull("erken") ?: true,
                 countdown = c["geri_sayim"]?.let { ltext(it, "$where.geri_sayim") },
                 preparations = c.array("hazirlik").map { x ->
                     val h = x.jsonObject
@@ -454,20 +459,21 @@ object ContentParser {
                         description = ltext(h["aciklama"], "$where.hazirlik.$hid.aciklama"),
                         result = ltext(h["sonuc"], "$where.hazirlik.$hid.sonuc"),
                         cost = h.int("bedel") ?: 1,
-                        condition = h["kosul"]?.let { condition(it.jsonObject) },
+                        condition = h.cond("kosul"),
                         operationEffects = h.array("operasyonda").flatMap { effects(it.jsonObject, "$where.hazirlik.$hid.operasyonda") },
                     )
                 },
             )
+            }
         }
         return ChapterTable(list.sortedBy { it.no }, bases)
     }
 
     private fun parseTower(o: JsonObject): TowerDef {
-        val lvl = o["seviye"] as? JsonObject
+        val lvl = o.child("seviye")
         return TowerDef(
             region = o.string("bolge") ?: throw ContentFormatException("kule: 'bolge' eksik"),
-            condition = o["kosul"]?.let { condition(it.jsonObject) },
+            condition = o.cond("kosul"),
             baseLevel = lvl?.double("taban") ?: 20.0,
             growth = lvl?.double("carpan") ?: 1.0385,
             floors = o.int("kat_sayisi") ?: 100,
@@ -481,7 +487,7 @@ object ContentParser {
                     lines = b.array("metinler").map { ltext(it, "kule.bantlar[$i].metin") },
                 )
             },
-            storyFloors = (o["hikaye_katlari"] as? JsonObject)?.map { (k, v) ->
+            storyFloors = o.child("hikaye_katlari")?.map { (k, v) ->
                 (k.toIntOrNull() ?: throw ContentFormatException("kule.hikaye_katlari: '$k' kat numarası olmalı")) to v.str(k)
             }?.toMap() ?: emptyMap(),
         )
@@ -495,7 +501,7 @@ object ContentParser {
                 id = id,
                 name = ltext(e["ad"], "son.$id.ad"),
                 summary = ltext(e["ozet"], "son.$id.ozet"),
-                condition = e["kosul"]?.let { condition(it.jsonObject) },
+                condition = e.cond("kosul"),
                 scenes = e.strings("sahne").ifEmpty { throw ContentFormatException("son $id: 'sahne' eksik") },
                 order = e.int("sira") ?: 0,
                 hidden = e.bool("gizli"),
@@ -504,40 +510,36 @@ object ContentParser {
         }
         o.objectOf("arketipler")?.forEach { (id, v) ->
             val a = v.jsonObject
-            table.archetypes += ArchetypeDef(id, ltext(a["ad"], "arketip.$id.ad"), ltext(a["aciklama"], "arketip.$id.aciklama"), a["kosul"]?.let { condition(it.jsonObject) })
+            table.archetypes += ArchetypeDef(id, ltext(a["ad"], "arketip.$id.ad"), ltext(a["aciklama"], "arketip.$id.aciklama"), a.cond("kosul"))
         }
         fun lines(x: JsonObject?, kind: String) = x?.map { (id, v) ->
-            id to v.jsonArray.map { l ->
+            id to (v as? JsonArray ?: throw ShapeException("epilog.$kind.$id: liste bekleniyordu, bulunan: ${v.brief()}")).map { l ->
                 val lo = l.jsonObject
-                EpilogueLine(lo["kosul"]?.let { condition(it.jsonObject) }, ltext(lo["metin"], "epilog.$kind.$id"))
+                EpilogueLine(lo.cond("kosul"), ltext(lo["metin"], "epilog.$kind.$id"))
             }
         }?.toMap() ?: emptyMap()
-        val ep = o["epilog"] as? JsonObject
-        table.npcFates += lines(ep?.get("npc") as? JsonObject, "npc")
-        table.factionFates += lines(ep?.get("fraksiyon") as? JsonObject, "fraksiyon")
+        val ep = o.child("epilog")
+        table.npcFates += lines(ep?.child("npc"), "npc")
+        table.factionFates += lines(ep?.child("fraksiyon"), "fraksiyon")
     }
 
     private fun parseFeat(id: String, o: JsonObject) = FeatDef(
         id = id,
         name = ltext(o["ad"], "$id.ad"),
-        reactions = o["tepkiler"]?.jsonObject?.map { (k, v) -> k to v.int("$id.tepkiler.$k") }?.toMap() ?: emptyMap(),
-        lines = o["satirlar"]?.jsonObject?.map { (k, v) -> k to ltext(v, "$id.satirlar.$k") }?.toMap() ?: emptyMap(),
-        titleAt = (o["unvan"] as? JsonObject)?.int("esik"),
-        title = (o["unvan"] as? JsonObject)?.string("id"),
+        reactions = o.child("tepkiler")?.map { (k, v) -> k to v.int("$id.tepkiler.$k") }?.toMap() ?: emptyMap(),
+        lines = o.child("satirlar")?.map { (k, v) -> k to ltext(v, "$id.satirlar.$k") }?.toMap() ?: emptyMap(),
+        titleAt = o.child("unvan")?.int("esik"),
+        title = o.child("unvan")?.string("id"),
     )
 
-    fun parseStory(text: String): StoryFile = parseStory(YamlTree.parseObject(text, "hikaye"))
-
     internal fun parseStory(root: JsonObject): StoryFile {
-        val scenes = root.array("sahneler").map { parseScene(it.jsonObject) }
-        return StoryFile(root.string("baslangic"), scenes)
+        val scenes = at("sahneler") { root.array("sahneler").map { it.jsonObject } }.map { parseScene(it) }
+        return StoryFile(at("baslangic") { root.string("baslangic") }, scenes)
     }
-
-    fun parseNames(text: String): List<NameEntry> = parseNames(YamlTree.parseObject(text, "names.yaml"))
 
     internal fun parseNames(root: JsonObject): List<NameEntry> {
         return NameEntry.Kind.entries.flatMap { kind ->
-            val group = root[kind.tokenKey]?.jsonObject ?: JsonObject(emptyMap())
+            val group = root.objectOf(kind.tokenKey)
             group.map { (id, value) ->
                 val o = value.jsonObject
                 val full = ltext(o["ad"], "$id.ad")
@@ -549,8 +551,6 @@ object ContentParser {
         }
     }
 
-    fun parseTitles(text: String): List<TitleDef> = parseTitles(YamlTree.parseObject(text, "titles.yaml"))
-
     internal fun parseTitles(root: JsonObject): List<TitleDef> {
         return root.map { (id, value) ->
             val o = value.jsonObject
@@ -561,7 +561,7 @@ object ContentParser {
                 rarity = Rarity.fromKey(o.string("nadirlik")) ?: Rarity.COMMON,
                 statBonus = statMap(o["bonus"], id),
                 first = o.bool("ilk"),
-                reputationCap = o["itibar_tavani"]?.jsonObject?.map { (k, v) -> k to v.int("$id.itibar_tavani.$k") }?.toMap() ?: emptyMap(),
+                reputationCap = o.child("itibar_tavani")?.map { (k, v) -> k to v.int("$id.itibar_tavani.$k") }?.toMap() ?: emptyMap(),
             )
         }
     }
@@ -575,7 +575,7 @@ object ContentParser {
             kind = kind,
             affinity = o.string("egilim")?.let { affinity(it, id) },
             affinities = o.strings("egilimler").map { affinity(it, "$id.egilimler") },
-            unlock = o["kosul"]?.let { condition(it.jsonObject) },
+            unlock = o.cond("kosul"),
             evolvesFrom = o.string("onceki"),
             grade = o.string("kademe")?.let { Grade.fromKey(it) ?: throw ContentFormatException("sınıf $id: bilinmeyen kademe $it") },
             growth = statMap(o["artis"], "$id.artis"),
@@ -585,8 +585,8 @@ object ContentParser {
     }
 
     private fun parseSkill(id: String, o: JsonObject): SkillDef {
-        val cost = o["maliyet"]?.jsonObject
-        val status = o["durum"]?.jsonObject?.let { d ->
+        val cost = o.child("maliyet")
+        val status = o.child("durum")?.let { d ->
             StatusApplication(
                 effect = d.string("etki") ?: throw ContentFormatException("yetenek $id: durum.etki eksik"),
                 chance = d.double("sans") ?: 1.0,
@@ -620,13 +620,13 @@ object ContentParser {
         return FusionRecipe(
             id = id,
             inputs = o.strings("girdiler"),
-            condition = o["kosul"]?.let { condition(it.jsonObject) },
+            condition = o.cond("kosul"),
             result = o.string("sonuc") ?: throw ContentFormatException("kaynaştırma $id: 'sonuc' eksik"),
         )
     }
 
     private fun parseItem(id: String, o: JsonObject): ItemDef {
-        val use = o["kullan"]?.jsonObject?.let { u -> ItemUse(
+        val use = o.child("kullan")?.let { u -> ItemUse(
                 hp = u.int("hp") ?: 0,
                 mp = u.int("mp") ?: 0,
                 cures = u.strings("temizle"),
@@ -648,7 +648,7 @@ object ContentParser {
     private fun parseRecipe(id: String, o: JsonObject) = RecipeDef(
         id = id,
         profession = o.string("meslek") ?: throw ContentFormatException("tarif $id: 'meslek' eksik"),
-        inputs = o["girdiler"]?.jsonObject?.map { (k, v) -> k to v.int("$id.girdiler.$k") }?.toMap() ?: emptyMap(),
+        inputs = o.child("girdiler")?.map { (k, v) -> k to v.int("$id.girdiler.$k") }?.toMap() ?: emptyMap(),
         output = o.string("sonuc") ?: throw ContentFormatException("tarif $id: 'sonuc' eksik"),
         count = o.int("adet") ?: 1,
         minLevel = o.int("seviye") ?: 1,
@@ -662,44 +662,47 @@ object ContentParser {
         kind = o.string("tur") ?: throw ContentFormatException("günlük $id: 'tur' eksik"),
         steps = o.int("adim") ?: 1,
         xp = o.int("xp") ?: 0,
-        condition = o["kosul"]?.let { condition(it.jsonObject) },
+        condition = o.cond("kosul"),
     )
 
     private fun parseScene(o: JsonObject): Scene {
-        val id = o.string("id") ?: throw ContentFormatException("Sahnede 'id' eksik")
+        val id = at("sahne") { o.string("id") } ?: throw ContentFormatException("Sahnede 'id' eksik")
+        val where = "sahne $id"
+        o.only(where, SCENE_KEYS)
+        fun <R> items(key: String, label: String, f: (JsonObject, String) -> R): List<R> =
+            at(where) { o.array(key) }.mapIndexed { i, e -> "$where $label ${i + 1}".let { w -> at(w) { f(e.jsonObject, w) } } }
         return Scene(
             id = id,
-            place = o.string("yer"),
-            paragraphs = o.array("paragraflar").map { parseParagraph(it, id) },
-            notices = o.array("bildirimler").map { parseNotice(it.jsonObject, id) },
-            choices = o.array("secenekler").map { parseChoice(it.jsonObject, id) },
-            isEnding = o.bool("son"),
-            insights = o.array("sezgiler").map { e ->
-                val i = e.jsonObject
+            place = at(where) { o.string("yer") },
+            paragraphs = items("paragraflar", "paragraf") { p, w -> parseParagraph(p, id, w) },
+            notices = items("bildirimler", "bildirim") { n, _ -> parseNotice(n, id) },
+            choices = at(where) { o.array("secenekler") }.mapIndexed { i, e -> parseChoice(at("$where seçenek ${i + 1}") { e.jsonObject }, id) },
+            isEnding = at(where) { o.bool("son") },
+            insights = items("sezgiler", "sezgi") { i, _ ->
                 Insight(
                     narration = i.bool("anlati"),
                     text = ltext(i["metin"], "$id.sezgi"),
-                    condition = i["kosul"]?.let { condition(it.jsonObject) } ?: throw ContentFormatException("$id: sezgide 'kosul' eksik"),
+                    condition = i.cond("kosul") ?: throw ContentFormatException("$id: sezgide 'kosul' eksik"),
                 )
             },
-            companionLines = o.array("yoldas_tepkileri").map { e ->
-                val c = e.jsonObject
+            companionLines = items("yoldas_tepkileri", "yoldaş tepkisi") { c, _ ->
                 com.yukselis.engine.story.CompanionLine(
                     npc = c.string("npc") ?: throw ContentFormatException("$id: yoldas_tepkileri.npc eksik"),
                     text = ltext(c["metin"], "$id.yoldas_tepkisi"),
-                    condition = c["kosul"]?.let { condition(it.jsonObject) },
+                    condition = c.cond("kosul"),
                 )
             },
         )
     }
 
-    private fun parseParagraph(e: JsonElement, sceneId: String): Paragraph {
-        val o = e.jsonObject
-        // Kısa biçim: {"tr": ..., "en": ...}; uzun biçim: {"metin": {...}, "kosul": {...}}
+    private fun parseParagraph(o: JsonObject, sceneId: String, where: String): Paragraph {
+        // Kısa biçim: {"tr": ..., "en": ...} (isteğe bağlı "kosul"); uzun biçim: {"metin": {...}, "kosul": {...}}
         return if ("metin" in o) {
-            Paragraph(ltext(o["metin"], "$sceneId.paragraf"), o["kosul"]?.let { condition(it.jsonObject) })
+            o.only(where, PARAGRAPH_LONG_KEYS)
+            Paragraph(ltext(o["metin"], "$sceneId.paragraf"), o.cond("kosul"))
         } else {
-            Paragraph(ltext(o, "$sceneId.paragraf"))
+            o.only(where, PARAGRAPH_KEYS)
+            Paragraph(ltext(o, "$sceneId.paragraf"), o.cond("kosul"))
         }
     }
 
@@ -710,41 +713,54 @@ object ContentParser {
             lines = o.array("satirlar").map { ltext(it, "$sceneId.bildirim.satir") },
             rarity = Rarity.fromKey(o.string("nadirlik")),
         ),
-        condition = o["kosul"]?.let { condition(it.jsonObject) },
+        condition = o.cond("kosul"),
     )
 
     private fun parseChoice(o: JsonObject, sceneId: String): ChoiceDef {
-        val id = o.string("id") ?: throw ContentFormatException("$sceneId: seçenekte 'id' eksik")
-        return ChoiceDef(
-            id = id,
-            label = ltext(o["etiket"], "$sceneId.$id.etiket"),
-            requires = o["gerekli"]?.let { condition(it.jsonObject) },
-            showWhen = o["goster"]?.let { condition(it.jsonObject) },
-            effects = o.array("etkiler").flatMap { effects(it.jsonObject, "$sceneId.$id") },
-            next = o.string("sonraki"),
-            kind = ChoiceKind.fromKey(o.string("tur")),
-            chronicle = o["kronik"]?.let { ltext(it, "$sceneId.$id.kronik") },
-            chronicleWeight = o.int("kronik_agirlik"),
-            check = (o["zar"] as? JsonObject)?.let { z ->
-                DiceCheck(
-                    stat = stat(z.string("stat") ?: throw ContentFormatException("$sceneId.$id: zar.stat eksik")),
-                    difficulty = z.int("zorluk") ?: throw ContentFormatException("$sceneId.$id: zar.zorluk eksik"),
-                    oneShot = z.bool("tek"),
-                    failNext = z.string("basarisiz"),
-                    failEffects = z.array("basarisiz_etkiler").flatMap { effects(it.jsonObject, "$sceneId.$id.basarisiz") },
-                )
-            },
-        )
+        val id = at("sahne $sceneId seçenek") { o.string("id") } ?: throw ContentFormatException("$sceneId: seçenekte 'id' eksik")
+        val where = "sahne $sceneId seçenek $id"
+        o.only(where, CHOICE_KEYS)
+        return at(where) {
+            ChoiceDef(
+                id = id,
+                label = ltext(o["etiket"], "$sceneId.$id.etiket"),
+                requires = o.cond("gerekli"),
+                showWhen = o.cond("goster"),
+                effects = o.array("etkiler").flatMap { effects(it.jsonObject, "$sceneId.$id") },
+                next = o.string("sonraki"),
+                kind = ChoiceKind.fromKey(o.string("tur")),
+                chronicle = o["kronik"]?.let { ltext(it, "$sceneId.$id.kronik") },
+                chronicleWeight = o.int("kronik_agirlik"),
+                check = o.child("zar")?.let { z ->
+                    z.only("$where zar", DICE_KEYS)
+                    inKey("zar") {
+                        DiceCheck(
+                            stat = stat(z.string("stat") ?: throw ContentFormatException("$sceneId.$id: zar.stat eksik")),
+                            difficulty = z.int("zorluk") ?: throw ContentFormatException("$sceneId.$id: zar.zorluk eksik"),
+                            oneShot = z.bool("tek"),
+                            failNext = z.string("basarisiz"),
+                            failEffects = z.array("basarisiz_etkiler").flatMap { effects(it.jsonObject, "$sceneId.$id.basarisiz") },
+                        )
+                    }
+                },
+            )
+        }
     }
 
     fun condition(o: JsonObject, endings: EndingTable = EndingTable.current): Condition {
         val parts = o.flatMap { (key, value) ->
-            when (key) {
+            inKey("koşul '$key'") { conditionPart(key, value, endings) }
+        }
+        return parts.singleOrNull() ?: Condition.All(parts)
+    }
+
+    private fun conditionPart(key: String, value: JsonElement, endings: EndingTable): List<Condition> {
+        return when (key) {
                 "stat" -> value.jsonObject.map { (k, v) -> Condition.StatAtLeast(stat(k), v.int(k)) }
                 // Tek bayrak ya da liste (hepsi): `bayrak_yok: [a, b]`.
                 "bayrak" -> flagList(value, key).map { Condition.HasFlag(it) }
                 "bayrak_yok" -> flagList(value, key).map { Condition.LacksFlag(it) }
-                "herhangi" -> listOf(Condition.AnyOf((value as? kotlinx.serialization.json.JsonArray ?: throw ContentFormatException("herhangi: liste bekleniyordu"))
+                "herhangi" -> listOf(Condition.AnyOf((value as? JsonArray ?: throw ShapeException("liste bekleniyordu, bulunan: ${value.brief()}"))
                     .map { condition(it.jsonObject, endings) }))
                 "degisken_min" -> value.jsonObject.map { (k, v) -> Condition.VarAtLeast(k, v.int(k)) }
                 "degisken_max" -> value.jsonObject.map { (k, v) -> Condition.VarAtMost(k, v.int(k)) }
@@ -767,13 +783,13 @@ object ContentParser {
                 "bolum" -> value.int(key).let { listOf(Condition.ChapterAtLeast(it), Condition.ChapterAtMost(it)) }
                 "bolum_min" -> listOf(Condition.ChapterAtLeast(value.int(key)))
                 "bolum_max" -> listOf(Condition.ChapterAtMost(value.int(key)))
-                "gorevde" -> listOf(Condition.OnMission(value.jsonPrimitive.booleanOrNull ?: true))
+                "gorevde" -> listOf(Condition.OnMission(value.jsonPrimitive.let { it.booleanOrNull ?: throw ShapeException("true ya da false bekleniyordu, bulunan: ${it.brief()}") }))
                 "gorev_turu" -> listOf(Condition.OnMission(true, value.str(key)))
                 "perde" -> listOf(Condition.InAct(value.int(key)))
                 "gun_min" -> listOf(Condition.DayAtLeast(value.int(key)))
                 "gun_max" -> listOf(Condition.DayAtMost(value.int(key)))
                 "gorev" -> value.jsonObject.map { (k, v) ->
-                    Condition.QuestIs(k, QuestStatus.fromKey(v.str(k)) ?: throw ContentFormatException("görev $k: durum basla/tamam/basarisiz olmalı"))
+                    Condition.QuestIs(k, QuestStatus.fromKey(v.str(k)) ?: throw ShapeException("görev $k: durum basla/tamam/basarisiz olmalı"))
                 }
                 // ---- Aşama 5 ----
                 "npc_hayatta" -> listOf(Condition.NpcAlive(value.str(key)))
@@ -789,12 +805,12 @@ object ContentParser {
                 "bilgi" -> listOf(Condition.Knows(value.str(key)))
                 "npc_savasabilir" -> listOf(Condition.NpcCanFight(value.str(key)))
                 "lider_fraksiyon" -> listOf(Condition.TopReputation(value.str(key), LEADER_POOL))
-                "yoldas_yer" -> listOf(if ((value as? kotlinx.serialization.json.JsonPrimitive)?.content == "false") Condition.NoPartyRoom else Condition.PartyRoom)
+                "yoldas_yer" -> listOf(if ((value as? JsonPrimitive)?.content == "false") Condition.NoPartyRoom else Condition.PartyRoom)
                 "gorunen_seviye_min" -> listOf(Condition.PublicLevelAtLeast(value.int(key)))
                 "gorunen_seviye_max" -> listOf(Condition.PublicLevelAtMost(value.int(key)))
                 "iz" -> listOf(Condition.HasTrait(value.str(key)))
                 // ---- Aşama 7 ----
-                "kademe_min" -> listOf(Condition.GradeAtLeast(Grade.fromKey(value.str(key)) ?: throw ContentFormatException("kademe_min: F–S olmalı")))
+                "kademe_min" -> listOf(Condition.GradeAtLeast(Grade.fromKey(value.str(key)) ?: throw ShapeException("F–S olmalı")))
                 "ordu_min" -> listOf(Condition.ArmyAtLeast(value.int(key)))
                 "yoldas_sayisi_max" -> listOf(Condition.CompanionsAtMost(value.int(key)))
                 "oz" -> listOf(Condition.HasEssence(value.str(key)))
@@ -802,13 +818,15 @@ object ContentParser {
                 "son_uygun" -> listOf(Condition.EndingEligible(value.str(key), endings))
                 "hicbir_son" -> listOf(Condition.NoEnding(endings))
                 "son" -> listOf(Condition.EndingIs(value.str(key)))
-                else -> throw ContentFormatException("Bilinmeyen koşul: $key")
-            }
+                else -> throw ShapeException("bilinmeyen koşul")
         }
-        return parts.singleOrNull() ?: Condition.All(parts)
     }
 
     private fun effects(o: JsonObject, where: String): List<Effect> = o.flatMap { (key, value) ->
+        effect(key, value, where)
+    }
+
+    private fun effect(key: String, value: JsonElement, where: String): List<Effect> = inKey("etki '$key'") {
         when (key) {
             "bayrak" -> listOf(Effect.SetFlag(value.str(key)))
             "bayrak_kaldir" -> listOf(Effect.ClearFlag(value.str(key)))
@@ -833,13 +851,15 @@ object ContentParser {
             "savas" -> listOf(Effect.StartCombat(combatSpec(value.jsonObject, where)))
             "tohum" -> listOf(
                 (value.jsonObject).let { t ->
+                    // `gecikme: 3` ya da `gecikme: { min, max }`.
                     val delay = t["gecikme"] as? JsonObject
+                    val fixed = if (delay == null) t.int("gecikme") else null
                     Effect.PlantSeed(
                         eventId = t.string("olay") ?: throw ContentFormatException("$where: tohum.olay eksik"),
-                        minDelay = delay?.int("min") ?: t.int("gecikme") ?: 1,
-                        maxDelay = delay?.int("max") ?: delay?.int("min") ?: t.int("gecikme") ?: 1,
-                        // Koşul ham metin olarak saklanır (kayda girer); vadesinde ayrıştırılır.
-                        condition = t["kosul"]?.let { c -> condition(c.jsonObject); c.toString() },
+                        minDelay = delay?.int("min") ?: fixed ?: 1,
+                        maxDelay = delay?.int("max") ?: delay?.int("min") ?: fixed ?: 1,
+                        // Koşul ham metin (JSON) olarak saklanır (kayda girer); vadesinde ayrıştırılır.
+                        condition = t.child("kosul")?.let { c -> inKey("tohum.kosul") { condition(c) }; c.toString() },
                         npc = t.string("npc"),
                         reminder = t["hatirlatma"]?.let { ltext(it, "$where.tohum.hatirlatma") },
                     )
@@ -918,7 +938,7 @@ object ContentParser {
             base = o.int("taban") ?: 0,
             multiplier = o.double("kat") ?: 1.0,
             tags = o.strings("etiketler"),
-            status = o["durum"]?.jsonObject?.let { d ->
+            status = o.child("durum")?.let { d ->
                 StatusApplication(d.string("etki") ?: throw ContentFormatException("$where.$id: durum.etki eksik"), d.double("sans") ?: 1.0, d.int("sure") ?: 1)
             },
             cooldown = o.int("bekleme") ?: 0,
@@ -928,7 +948,7 @@ object ContentParser {
 
     private fun parseEnemy(id: String, o: JsonObject): EnemyDef {
         val level = o.int("seviye") ?: throw ContentFormatException("düşman $id: 'seviye' eksik")
-        val statsObj = o["statlar"]?.jsonObject ?: throw ContentFormatException("düşman $id: 'statlar' eksik")
+        val statsObj = o.child("statlar") ?: throw ContentFormatException("düşman $id: 'statlar' eksik")
         val stats = Stats(Stat.entries.associateWith { s -> statsObj.int(s.key) ?: throw ContentFormatException("düşman $id: statlar.${s.key} eksik") })
         return EnemyDef(
             id = id,
@@ -946,9 +966,9 @@ object ContentParser {
             weakness = o.string("zaaf"),
             weaknessText = o["zaaf_metin"]?.let { ltext(it, "$id.zaaf_metin") },
             attacks = o.array("saldirilar").map { parseAttack(it.jsonObject, id) },
-            xp = (o["xp"] as? JsonPrimitive)?.longOrNull ?: 0,
+            xp = o.long("xp") ?: 0,
             credits = o.int("kredi") ?: 0,
-            loot = o["ganimet"]?.jsonObject?.map { (k, v) -> k to (v.jsonPrimitive.doubleOrNull ?: 0.0) }?.toMap() ?: emptyMap(),
+            loot = o.child("ganimet")?.let { g -> g.keys.associateWith { k -> g.double(k) ?: 0.0 } } ?: emptyMap(),
             tags = o.strings("etiketler"),
             boss = o.bool("boss"),
             phases = o.array("fazlar").map { e ->
@@ -957,7 +977,7 @@ object ContentParser {
                     threshold = f.int("esik") ?: throw ContentFormatException("düşman $id: fazda 'esik' eksik"),
                     text = ltext(f["metin"], "$id.faz.metin"),
                     buff = statMap(f["guclenme"], "$id.faz.guclenme"),
-                    attack = f["saldiri"]?.jsonObject?.let { parseAttack(it, "$id.faz") },
+                    attack = f.child("saldiri")?.let { parseAttack(it, "$id.faz") },
                 )
             },
         )
@@ -968,9 +988,9 @@ object ContentParser {
         title = ltext(o["baslik"], "$id.baslik"),
         // Satır düz {tr, en} ya da koşullu {metin: {tr, en}, kosul: {…}} olabilir.
         lines = o.array("satirlar").map { e -> (e as? JsonObject)?.get("metin")?.let { ltext(it, "$id.satir") } ?: ltext(e, "$id.satir") },
-        condition = o["kosul"]?.let { condition(it.jsonObject) } ?: throw ContentFormatException("uyanış $id: 'kosul' eksik"),
+        condition = o.cond("kosul") ?: throw ContentFormatException("uyanış $id: 'kosul' eksik"),
         effects = o.array("etkiler").flatMap { effects(it.jsonObject, "uyanış $id") },
-        lineConditions = o.array("satirlar").map { e -> (e as? JsonObject)?.get("kosul")?.let { condition(it.jsonObject) } },
+        lineConditions = o.array("satirlar").map { e -> (e as? JsonObject)?.cond("kosul") },
     )
 
     private fun ltext(e: JsonElement?, where: String): LText {
@@ -979,42 +999,122 @@ object ContentParser {
     }
 
     private fun statMap(e: JsonElement?, where: String): Map<Stat, Int> =
-        (e as? JsonObject)?.map { (k, v) -> stat(k) to v.int("$where.$k") }?.toMap() ?: emptyMap()
+        e.orNull()?.let { m -> inKey(where) { m.jsonObject.map { (k, v) -> stat(k) to v.int("$where.$k") }.toMap() } } ?: emptyMap()
 
-    private fun stat(key: String): Stat = Stat.fromKey(key) ?: throw ContentFormatException("Bilinmeyen stat: $key")
+    private fun stat(key: String): Stat = Stat.fromKey(key) ?: throw ShapeException("bilinmeyen stat '$key'")
 
-    private fun axis(key: String): MoralAxis = MoralAxis.fromKey(key) ?: throw ContentFormatException("Bilinmeyen ahlak ekseni: $key")
+    private fun axis(key: String): MoralAxis = MoralAxis.fromKey(key) ?: throw ShapeException("bilinmeyen ahlak ekseni '$key'")
 
     private fun affinity(key: String, where: String): Affinity =
         Affinity.fromKey(key) ?: throw ContentFormatException("$where: bilinmeyen eğilim '$key'")
 
-    private fun JsonObject.string(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
+    // ---------------------------------------------------------------- Biçim yardımcıları
+    // Yanlış biçim (eşlem yerine metin, sayı yerine yazı…) kotlinx'in IllegalArgumentException'ı yerine [ShapeException]
+    // fırlatır; en yakın [at] sarmalayıcısı sahne/olay/tanım kimliğini, [inFile] dosya adını ekler.
 
-    private fun JsonObject.int(key: String): Int? = (this[key] as? JsonPrimitive)?.intOrNull
+    /** Yeri henüz bilinmeyen biçim hatasına yer ekler ("sahne x seçenek y: …"). */
+    private inline fun <T> at(where: String, block: () -> T): T = try {
+        block()
+    } catch (e: ShapeException) {
+        throw ContentFormatException("$where: ${e.message}")
+    }
 
-    private fun JsonObject.double(key: String): Double? = (this[key] as? JsonPrimitive)?.doubleOrNull
+    /** Ara düzey (koşul ya da etki anahtarı): hata yersiz kalır, yalnız anahtar adı eklenir. */
+    private inline fun <T> inKey(what: String, block: () -> T): T = try {
+        block()
+    } catch (e: ShapeException) {
+        throw ShapeException("$what: ${e.message}")
+    }
 
-    private fun JsonObject.bool(key: String): Boolean = (this[key] as? JsonPrimitive)?.booleanOrNull ?: false
+    /** Biçim hatasının başına dosya adını koyar; ad bilinmiyorsa (ikili önbellek) hata olduğu gibi çıkar. */
+    private inline fun <T> inFile(file: String?, block: () -> T): T = try {
+        block()
+    } catch (e: ContentFormatException) {
+        throw if (file == null) e else ContentFormatException("$file: ${e.message}")
+    }
 
-    private fun JsonObject.ints(key: String): List<Int> = when (val v = this[key]) {
-        is JsonArray -> v.mapNotNull { it.jsonPrimitive.intOrNull }
-        is JsonPrimitive -> listOfNotNull(v.intOrNull)
-        else -> emptyList()
+    private fun JsonElement.brief(): String = when (this) {
+        is JsonNull -> "boş değer"
+        is JsonObject -> "eşlem {" + keys.take(3).joinToString() + (if (size > 3) ", …" else "") + "}"
+        is JsonArray -> "liste ($size öğe)"
+        is JsonPrimitive -> "'" + content.take(40) + "'"
+    }
+
+    private fun JsonElement?.orNull(): JsonElement? = this?.takeUnless { it is JsonNull }
+
+    private val JsonElement.jsonObject: JsonObject
+        get() = this as? JsonObject ?: throw ShapeException("eşlem (map) bekleniyordu, bulunan: ${brief()}")
+
+    private val JsonElement.jsonPrimitive: JsonPrimitive
+        get() = this as? JsonPrimitive ?: throw ShapeException("tek değer bekleniyordu, bulunan: ${brief()}")
+
+    /** Alt eşlem; anahtar yoksa (ya da boşsa) null, başka biçimdeyse hata. */
+    private fun JsonObject.child(key: String): JsonObject? =
+        this[key].orNull()?.let { it as? JsonObject ?: throw ShapeException("'$key': eşlem (map) bekleniyordu, bulunan: ${it.brief()}") }
+
+    private fun JsonObject.cond(key: String): Condition? = child(key)?.let { c -> inKey("'$key'") { condition(c) } }
+
+    /** Tek değer; anahtar yoksa null, eşlem ya da listeyse hata. */
+    private fun JsonObject.prim(key: String): JsonPrimitive? =
+        this[key].orNull()?.let { it as? JsonPrimitive ?: throw ShapeException("'$key': tek değer bekleniyordu, bulunan: ${it.brief()}") }
+
+    private fun JsonObject.string(key: String): String? = prim(key)?.content
+
+    // Anahtar yazılmış ama okunamıyorsa varsayılana düşülmez (`son: yes`, `gerilim: "3.5"`): hata.
+    private fun JsonObject.int(key: String): Int? =
+        prim(key)?.let { it.intOrNull ?: throw ShapeException("'$key': tam sayı bekleniyordu, bulunan: ${it.brief()}") }
+
+    private fun JsonObject.long(key: String): Long? =
+        prim(key)?.let { it.longOrNull ?: throw ShapeException("'$key': tam sayı bekleniyordu, bulunan: ${it.brief()}") }
+
+    private fun JsonObject.double(key: String): Double? =
+        prim(key)?.let { it.doubleOrNull ?: throw ShapeException("'$key': sayı bekleniyordu, bulunan: ${it.brief()}") }
+
+    private fun JsonObject.boolOrNull(key: String): Boolean? =
+        prim(key)?.let { it.booleanOrNull ?: throw ShapeException("'$key': true ya da false bekleniyordu, bulunan: ${it.brief()}") }
+
+    private fun JsonObject.bool(key: String): Boolean = boolOrNull(key) ?: false
+
+    private fun JsonObject.ints(key: String): List<Int> = when (val v = this[key].orNull()) {
+        null -> emptyList()
+        is JsonArray -> v.map { it.int(key) }
+        is JsonPrimitive -> listOf(v.int(key))
+        else -> throw ShapeException("'$key': sayı ya da sayı listesi bekleniyordu, bulunan: ${v.brief()}")
     }
 
     /** Tek değer ya da liste: `bolge: orman` ya da `bolge: [orman, carsi]`. */
-    private fun JsonObject.strings(key: String): List<String> =
-        (this[key] as? JsonPrimitive)?.contentOrNull?.let { listOf(it) } ?: stringList(key)
+    private fun JsonObject.strings(key: String): List<String> = when (val v = this[key].orNull()) {
+        null -> emptyList()
+        is JsonPrimitive -> listOf(v.content)
+        is JsonArray -> v.map { it.str(key) }
+        else -> throw ShapeException("'$key': metin ya da metin listesi bekleniyordu, bulunan: ${v.brief()}")
+    }
 
-    private fun JsonObject.stringList(key: String): List<String> =
-        (this[key] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
+    private fun JsonObject.objectOf(key: String): JsonObject = child(key) ?: JsonObject(emptyMap())
 
-    private fun JsonObject.objectOf(key: String): JsonObject = this[key]?.jsonObject ?: JsonObject(emptyMap())
+    private fun JsonObject.array(key: String): JsonArray =
+        this[key].orNull()?.let { it as? JsonArray ?: throw ShapeException("'$key': liste bekleniyordu, bulunan: ${it.brief()}") } ?: JsonArray(emptyList())
 
-    private fun JsonObject.array(key: String): JsonArray = this[key]?.jsonArray ?: JsonArray(emptyList())
+    /** Tanınmayan anahtar sessizce yok sayılmaz (ör. seçenekte `goster` yerine `kosul`). */
+    private fun JsonObject.only(where: String, allowed: Set<String>) {
+        val unknown = keys.filter { it !in allowed }
+        if (unknown.isNotEmpty()) {
+            throw ContentFormatException("$where: bilinmeyen anahtar ${unknown.joinToString { "'$it'" }} (geçerli: ${allowed.joinToString()})")
+        }
+    }
+
+    private val SCENE_KEYS = setOf("id", "yer", "paragraflar", "bildirimler", "secenekler", "son", "sezgiler", "yoldas_tepkileri")
+    private val PARAGRAPH_KEYS = setOf("tr", "en", "kosul")
+    private val PARAGRAPH_LONG_KEYS = setOf("metin", "kosul")
+    private val CHOICE_KEYS = setOf("id", "etiket", "gerekli", "goster", "etkiler", "sonraki", "tur", "kronik", "kronik_agirlik", "zar")
+    private val DICE_KEYS = setOf("stat", "zorluk", "tek", "basarisiz", "basarisiz_etkiler")
+    private val EVENT_KEYS = setOf(
+        "id", "perde", "bolge", "gun", "kosul", "agirlik", "etiketler", "gerilim", "tekrar", "npc", "ana_yay", "kart", "onemli",
+        "yalniz_tohum", "kamp", "sahne", "sahneler", "konum",
+    )
 
     private fun JsonElement.int(where: String): Int =
-        jsonPrimitive.intOrNull ?: throw ContentFormatException("$where: tam sayı bekleniyordu")
+        (this as? JsonPrimitive)?.intOrNull ?: throw ShapeException("$where: tam sayı bekleniyordu, bulunan: ${brief()}")
 
     /** "İlk fraksiyon eğilimi" yarışan fraksiyonlar (Kadimler insan kampı değildir). */
     private val LEADER_POOL = listOf("lonca", "sessiz_ag", "siginak", "yukselenler")
@@ -1023,5 +1123,5 @@ object ContentParser {
         (value as? JsonArray)?.map { it.str(where) } ?: listOf(value.str(where))
 
     private fun JsonElement.str(where: String): String =
-        jsonPrimitive.contentOrNull ?: throw ContentFormatException("$where: metin bekleniyordu")
+        (this as? JsonPrimitive)?.contentOrNull ?: throw ShapeException("$where: metin bekleniyordu, bulunan: ${brief()}")
 }

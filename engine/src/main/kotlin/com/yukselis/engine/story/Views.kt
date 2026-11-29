@@ -439,6 +439,8 @@ data class EnemyView(
     val phaseThresholds: List<Int> = emptyList(),
     /** Analiz edildiyse zaaf etiketi (`ates`, `buz`, `goz` …): eşleşen yetenek/ortam vurgusu için. */
     val weaknessKey: String? = null,
+    /** Konuş/Tehdit bu düşmanda denenebilir mi: zeki, boss değil, adı olan NPC (düello) değil. */
+    val talkable: Boolean = false,
 )
 
 data class CombatLogView(val prose: String, val numbers: String?)
@@ -480,6 +482,8 @@ data class CombatView(
     val allies: List<AllyView> = emptyList(),
     /** Taktik (duruş, efor) ve Ortam açıldı mı: üçüncü tamamlanan savaştan ya da Perde 2'den itibaren (Paket 2). */
     val tacticsUnlocked: Boolean = true,
+    /** Kaçış denenebilir mi: savaşın kaçış sahnesi var ve ayakta boss yok. Yanlışsa arayüz Kaç'ı göstermez. */
+    val canFlee: Boolean = true,
 )
 
 data class AllyView(val name: String, val level: Int, val hp: Int, val maxHp: Int, val down: Boolean, val role: String)

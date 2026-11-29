@@ -1,11 +1,7 @@
 # Yükseliş Protokolü — R8 kuralları (Aşama 9).
-# Motor (engine) yansıma kullanmaz; içerik YAML'ı kaml'ın düğüm API'siyle, kayıtlar JsonElement API'siyle elle okunur
-# (kotlinx.serialization derleyici eklentisi yok). Yine de üçüncü taraf kütüphanelerin iç sınıfları korunur.
-
-# kaml ve YAML ayrıştırıcısı (snakeyaml-engine): ayrıştırıcı durum sınıflarını adla yükleyebilir.
--keep class com.charleskorn.kaml.** { *; }
--keep class it.krzeminski.snakeyaml.engine.** { *; }
--keep class org.snakeyaml.engine.** { *; }
+# Motor (engine) yansıma kullanmaz; kayıtlar JsonElement API'siyle elle okunur (kotlinx.serialization derleyici
+# eklentisi yok). Uygulama çalışırken YAML okumaz: içerik derleme zamanında `content.bin`'e derlenir ve tohum koşulları
+# JSON olarak çözülür. Bu yüzden kaml / snakeyaml korunmaz; R8 kullanılmayan kısmı atar.
 -dontwarn org.snakeyaml.engine.**
 -dontwarn it.krzeminski.snakeyaml.engine.**
 

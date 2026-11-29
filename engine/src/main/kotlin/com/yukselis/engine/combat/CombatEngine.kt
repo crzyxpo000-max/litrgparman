@@ -57,16 +57,29 @@ class CombatEngine(private val content: Content, private val effects: EffectAppl
         /** Savaş bitti (zafer, kaçış, yenilgi): `c` artık yazılmaz. */
         var over = false
 
+        /** Bu eylemde yazılan günlük satırları; `done()` bir kez ekler (her satırda 40'lık liste kopyalanmasın). */
+        private val pendingLog = mutableListOf<LogEntry>()
+
         fun log(prose: LText, numbers: LText? = null) {
-            c = c.copy(log = (c.log + LogEntry(capitalize(prose), numbers)).takeLast(CombatState.LOG_LIMIT))
+            pendingLog += LogEntry(capitalize(prose), numbers)
         }
 
+        private fun withLog(combat: CombatState): CombatState =
+            if (pendingLog.isEmpty()) combat else combat.copy(log = (combat.log + pendingLog).takeLast(CombatState.LOG_LIMIT))
+
         fun done(): Result {
-            val combat = if (over) s.combat else c
+            // Savaş bittiyse `s.combat` ya null'dır ya da ölüm anındaki kopyadır (Normal mod): o da satırları alır.
+            val combat = (if (over) s.combat else c)?.let(::withLog)
             return Result(s.copy(combat = combat, rngState = rng.state), notices)
         }
 
-        fun def(e: EnemyState): EnemyDef = enemyDef(e.id, s) ?: throw ActionRejected("Tanımsız düşman: ${e.id}")
+        /** NPC düşman tanımları eylem boyunca saklanır; etkiler NPC'yi değiştirebileceği için etki sonrası boşalır. */
+        private val npcDefs = HashMap<String, EnemyDef>()
+
+        fun def(e: EnemyState): EnemyDef {
+            if (npcIdOf(e.id) == null) return enemyDef(e.id, s) ?: throw ActionRejected("Tanımsız düşman: ${e.id}")
+            return npcDefs.getOrPut(e.id) { enemyDef(e.id, s) ?: throw ActionRejected("Tanımsız düşman: ${e.id}") }
+        }
         /** Düelloda sonucu işlenmiş NPC düşmanlar. */
         val npcHandled = mutableSetOf<String>()
         fun updateEnemy(uid: Int, f: (EnemyState) -> EnemyState) {
@@ -82,6 +95,7 @@ class CombatEngine(private val content: Content, private val effects: EffectAppl
             s = r.state
             rng.state = r.state.rngState
             notices += r.notices
+            npcDefs.clear()
         }
 
         fun sync(block: (WorldState) -> EffectApplier.Result) {
@@ -89,6 +103,7 @@ class CombatEngine(private val content: Content, private val effects: EffectAppl
             s = r.state
             rng.state = r.state.rngState
             notices += r.notices
+            npcDefs.clear()
         }
     }
 
@@ -98,7 +113,10 @@ class CombatEngine(private val content: Content, private val effects: EffectAppl
         if (npcIdOf(d.id) != null) d.name else LText(d.name.tr, if (d.name.en.startsWith("The ")) d.name.en.replaceFirst("The ", "the ") else "the ${d.name.en}")
 
     /** İngilizce metinde cümle başlarını büyük harfe çevirir ("the Sewer Rat staggers." → "The ..."). */
-    private fun capitalize(t: LText): LText = LText(t.tr, SENTENCE_START.replace(t.en) { m -> m.groupValues[1] + m.groupValues[2].uppercase() })
+    private fun capitalize(t: LText): LText {
+        val en = capitalizeSentences(t.en)
+        return if (en === t.en) t else LText(t.tr, en)
+    }
 
     // ---------------------------------------------------------------- NPC düşmanlar
 
@@ -108,8 +126,16 @@ class CombatEngine(private val content: Content, private val effects: EffectAppl
      */
     fun enemyDef(id: String, state: WorldState): EnemyDef? {
         content.enemies[id]?.let { return it }
-        // Ölçekli başvuru: "id@seviye" (Aşama 7).
-        EnemyScaling.parse(id).let { (base, level) -> if (level != null) return content.enemies[base]?.let { EnemyScaling.scale(it, level, EnemyScaling.pinnedGrade(id)) } }
+        // Ölçekli başvuru: "id@seviye" (Aşama 7). Tanım yalnız başvuru metnine ve içeriğe bağlıdır: saklanır.
+        scaledDefs[id]?.let { return it }
+        EnemyScaling.parse(id).let { (base, level) ->
+            if (level != null) {
+                val scaled = content.enemies[base]?.let { EnemyScaling.scale(it, level, EnemyScaling.pinnedGrade(id)) } ?: return null
+                if (scaledDefs.size >= SCALED_CACHE_LIMIT) scaledDefs.clear()
+                scaledDefs[id] = scaled
+                return scaled
+            }
+        }
         if (!id.startsWith(com.yukselis.engine.npc.NpcEngine.ENEMY_PREFIX)) return null
         val npcId = id.removePrefix(com.yukselis.engine.npc.NpcEngine.ENEMY_PREFIX)
         val d = content.npcs[npcId] ?: return null
@@ -134,12 +160,21 @@ class CombatEngine(private val content: Content, private val effects: EffectAppl
         )
     }
 
+    /**
+     * Ölçeklenmiş düşman tanımları ("id@120", "id@738^S"). Göreli başvurular (`@dunya`, `@oyuncu`) savaş başında sayıya
+     * çevrildiği için buraya yalnız sabit seviyeler girer; `npc:` tanımları NPC'nin durumuna bağlıdır, saklanmaz.
+     * Simülatör tek motoru birçok iş parçacığından kullanır: eşzamanlı harita.
+     */
+    private val scaledDefs = java.util.concurrent.ConcurrentHashMap<String, EnemyDef>()
+
     private fun npcIdOf(enemyId: String): String? =
         enemyId.takeIf { it.startsWith(com.yukselis.engine.npc.NpcEngine.ENEMY_PREFIX) }?.removePrefix(com.yukselis.engine.npc.NpcEngine.ENEMY_PREFIX)
 
     // ---------------------------------------------------------------- başlangıç
 
     fun start(state: WorldState, specIn: CombatSpec): Result {
+        // Boş liste "hepsi altta" sayılıp Ezme zaferi vermesin.
+        if (specIn.enemies.isEmpty()) throw ActionRejected("Savaşta düşman yok")
         // Düello/ihanet: "npc:@" olayın odak NPC'sine çözülür.
         // Göreli seviye (`@dunya`, `@oyuncu`) savaş başında sayıya çevrilir; kayıtta sabit kalır.
         val spec = specIn.copy(enemies = specIn.enemies.map { id ->
@@ -149,8 +184,9 @@ class CombatEngine(private val content: Content, private val effects: EffectAppl
         val defs = spec.enemies.map { enemyDef(it, state) ?: throw ActionRejected("Tanımsız düşman: $it") }
         val p = state.player
         val enemies = defs.mapIndexed { i, d ->
-            val mem = state.enemyMemory[EnemyScaling.baseId(d.id)]?.fled ?: 0
-            // Kaçan zeki düşman güçlenmiş olarak döner: her kaçış +2 seviye, statlara ve cana +%15/%20.
+            val mem = (state.enemyMemory[EnemyScaling.baseId(d.id)]?.fled ?: 0).coerceIn(0, CombatMath.MEMORY_CAP)
+            // Kaçan zeki düşman güçlenmiş olarak döner: her kaçış +2 seviye, statlara ve cana +%15/%20 (en çok
+            // MEMORY_CAP kaçış sayılır; türden biri öldürülünce hafıza sıfırlanır, bkz. finishWin).
             val stats = if (mem == 0) d.stats else Stats(d.stats.values.mapValues { (_, v) -> (v * (1 + 0.15 * mem)).roundToInt() })
             val hp = (d.maxHp * (1 + 0.2 * mem)).roundToInt()
             EnemyState(uid = i, id = d.id, hp = hp, maxHp = hp, level = d.level + 2 * mem, stats = stats)
@@ -236,6 +272,9 @@ class CombatEngine(private val content: Content, private val effects: EffectAppl
         // Sersem oyuncu eylem yapamaz (normalde tur sonunda atlanır; güvence).
         if (c.playerHas(StatusEffects.STUN)) {
             ctx.log(texts.format("savas_sersem"))
+            // Açılış vuruşunda (inisiyatif) gelen sersemleme buraya düşer: atlanan bu turla tükenir, yoksa tur sonu
+            // bir tur daha atlatırdı.
+            consumeStun(ctx)
             endPlayerAction(ctx)
             return ctx.done()
         }
@@ -283,9 +322,19 @@ class CombatEngine(private val content: Content, private val effects: EffectAppl
         strike(ctx, target, base = BASIC_BASE, stat = Stat.STR, multiplier = BASIC_MULT, tags = listOf("fiziksel", "yakin"), name = null)
     }
 
+    /** Sersemleme atlanan bir turla tükenir (süresi 1'den uzunsa bir azalır). */
+    private fun consumeStun(ctx: Ctx) {
+        ctx.c = ctx.c.copy(
+            playerStatuses = ctx.c.playerStatuses.mapNotNull {
+                if (it.effect != StatusEffects.STUN) it else if (it.turns > 1) it.copy(turns = it.turns - 1, fresh = false) else null
+            },
+        )
+    }
+
     private fun passesFear(ctx: Ctx): Boolean {
         if (!ctx.c.playerHas(StatusEffects.FEAR)) return true
-        if (CombatMath.fearCheck(ctx.s.player.stats[Stat.WIL], ctx.rng.d20())) return true
+        val opposing = ctx.c.living.maxOfOrNull { it.stats[Stat.WIL] } ?: 0
+        if (CombatMath.fearCheck(ctx.s.player.stats[Stat.WIL], ctx.rng.d20(), opposing)) return true
         ctx.log(texts.format("savas_korku"))
         return false
     }
@@ -406,7 +455,7 @@ class CombatEngine(private val content: Content, private val effects: EffectAppl
         val def = ctx.def(target)
         val p = ctx.s.player
         ctx.addVar("analiz_sayisi", 1)
-        if (ctx.rng.d20() + p.stats[Stat.PER] >= 8 + target.level / 2) {
+        if (CombatMath.statCheck(ctx.rng.d20(), p.stats[Stat.PER], target.stats[Stat.AGI], CombatMath.ANALYZE_THRESHOLD, target.level)) {
             ctx.updateEnemy(uid) { it.copy(analyzed = true) }
             val lines = listOfNotNull(
                 texts.formatL("savas_analiz_satir", "level" to num(target.level), "hp" to LText("${target.hp}/${target.maxHp}", "${target.hp}/${target.maxHp}")),
@@ -455,13 +504,19 @@ class CombatEngine(private val content: Content, private val effects: EffectAppl
             ctx.log(texts.formatL("savas_konus_anlamiyor", "enemy" to proseName(def)))
             return
         }
+        // Boss ve adı olan NPC (düello, ihanet) sözle savaştan çıkarılamaz: XP'siz, bayraksız, düello sonuçsuz zafer olurdu.
+        if (!talkable(def)) {
+            ctx.log(texts.formatL("savas_konus_kararli", "enemy" to proseName(def)))
+            return
+        }
         val p = ctx.s.player
+        val will = target.stats[Stat.WIL]
         val success = if (threaten) {
             p.grade > def.grade || p.level >= target.level + 5 ||
-                ctx.rng.d20() + (p.stats[Stat.STR] + p.stats[Stat.CHA]) / 2 >= 14 + target.level / 2
+                CombatMath.statCheck(ctx.rng.d20(), (p.stats[Stat.STR] + p.stats[Stat.CHA]) / 2, will, CombatMath.THREATEN_THRESHOLD, target.level)
         } else {
-            val wounded = if (target.hp * 100 / target.maxHp < 30) 4 else 0
-            ctx.rng.d20() + p.stats[Stat.CHA] + wounded >= 12 + target.level / 2
+            val wounded = if (target.hp * 100 / target.maxHp < 30) CombatMath.PERSUADE_WOUNDED_BONUS else 0
+            CombatMath.statCheck(ctx.rng.d20(), p.stats[Stat.CHA], will, CombatMath.PERSUADE_THRESHOLD, target.level, wounded)
         }
         if (!success) {
             ctx.log(texts.formatL("savas_konus_basarisiz", "enemy" to proseName(def)))
@@ -480,13 +535,14 @@ class CombatEngine(private val content: Content, private val effects: EffectAppl
 
     private fun flee(ctx: Ctx) {
         val living = ctx.c.living
-        if (living.any { ctx.def(it).boss }) {
+        // Kaçış sahnesi (`kac`) yazılmamış savaştan kaçılamaz: eskiden zafer sahnesi oynardı.
+        val target = ctx.c.spec.flee
+        if (target == null || living.any { ctx.def(it).boss }) {
             ctx.log(texts.format("savas_kac_boss"))
             return
         }
         if (ctx.rng.chance(CombatMath.fleeChance(ctx.s.player.stats, living.map { it.stats }))) {
             ctx.notices += Notice(NoticeKind.SYSTEM, texts.format("savas_kac_basarili"))
-            val target = ctx.c.spec.flee ?: ctx.c.spec.win
             leave(ctx, target)
         } else {
             ctx.log(texts.format("savas_kac_basarisiz"))
@@ -515,14 +571,21 @@ class CombatEngine(private val content: Content, private val effects: EffectAppl
         if (use.damage > 0) {
             val target = action.target?.let { ctx.c.enemy(it) }?.takeIf { it.alive } ?: ctx.c.living.firstOrNull() ?: return
             val d = ctx.def(target)
-            val dmg = CombatMath.damage(
-                use.damage, 0, 0.0, CombatMath.resistance(target.stats, true, false), ctx.rng,
-                CombatMath.gradeMultiplier(ctx.s.player.grade, d.grade),
-            )
-            ctx.log(texts.formatL("savas_esya_firlat", "item" to def.name, "target" to proseName(d)), numbers(dmg, emptyList()))
             val tags = listOfNotNull(use.inflicts?.let { if (it == StatusEffects.BURN) "ates" else null })
             val weak = d.weakness != null && d.weakness in tags
-            val killed = damageEnemy(ctx, target.uid, if (weak) (dmg * CombatMath.WEAKNESS_MULTIPLIER).roundToInt() else dmg)
+            // Günlükteki sayı uygulanan hasardır: zaaf ve savunma çarpanları vuruştaki (strike) gibi önce hesaplanır.
+            var extra = 1.0
+            if (weak) extra *= CombatMath.WEAKNESS_MULTIPLIER
+            if (target.guarding) extra *= CombatMath.DEFEND_MULTIPLIER
+            val dmg = CombatMath.damage(
+                use.damage, 0, 0.0, CombatMath.resistance(target.stats, true, false), ctx.rng,
+                CombatMath.gradeMultiplier(ctx.s.player.grade, d.grade), extra,
+            )
+            ctx.log(
+                texts.formatL("savas_esya_firlat", "item" to def.name, "target" to proseName(d)),
+                numbers(dmg, listOfNotNull(if (weak) texts.format("savas_zaaf") else null)),
+            )
+            val killed = damageEnemy(ctx, target.uid, dmg)
             if (!killed) use.inflicts?.let { applyEnemyStatus(ctx, target.uid, StatusApplication(it, 1.0, 3), ctx.s.player.level) }
         }
     }
@@ -688,7 +751,7 @@ class CombatEngine(private val content: Content, private val effects: EffectAppl
                 continue
             }
             if (narrow && attacked >= 2) continue
-            if (e.has(StatusEffects.FEAR) && !CombatMath.fearCheck(e.stats[Stat.WIL], ctx.rng.d20())) {
+            if (e.has(StatusEffects.FEAR) && !CombatMath.fearCheck(e.stats[Stat.WIL], ctx.rng.d20(), ctx.s.player.stats[Stat.WIL])) {
                 ctx.log(texts.formatL("savas_dusman_korku", "enemy" to proseName(def)))
                 continue
             }
@@ -771,17 +834,19 @@ class CombatEngine(private val content: Content, private val effects: EffectAppl
             fun setAlly(f: (AllyState) -> AllyState) {
                 ctx.c = ctx.c.copy(allies = ctx.c.allies.map { if (it.npc == a.npc) f(it) else it })
             }
-            setAlly { it.copy(cooldown = (it.cooldown - 1).coerceAtLeast(0)) }
+            // Bekleme bu turun başında düşer ve düşmüş değerle denetlenir (3 turluk bekleme 3 tur sürer).
+            val cooldown = (a.cooldown - 1).coerceAtLeast(0)
+            setAlly { it.copy(cooldown = cooldown) }
             val p = ctx.s.player
             val hpPct = p.hp * 100 / p.maxHp
-            if (cb.role == com.yukselis.engine.npc.CombatRole.GUARD && hpPct < 50 && a.cooldown <= 0) {
+            if (cb.role == com.yukselis.engine.npc.CombatRole.GUARD && hpPct < 50 && cooldown <= 0) {
                 val power = 5 + 2 * a.level
                 applyPlayerStatus(ctx, StatusInstance(StatusEffects.SHIELD, 2, power))
                 setAlly { it.copy(cooldown = 3) }
                 ctx.log(texts.formatL("savas_yoldas_kalkan", "ally" to name), texts.format("savas_kalkan", "n" to power))
                 continue
             }
-            if (cb.role == com.yukselis.engine.npc.CombatRole.HEALER && hpPct < 60 && a.cooldown <= 0) {
+            if (cb.role == com.yukselis.engine.npc.CombatRole.HEALER && hpPct < 60 && cooldown <= 0) {
                 val raw = 10 + 2 * a.level + a.stats[Stat.WIS]
                 val heal = if (ctx.c.playerHas(StatusEffects.POISON)) raw / 2 else raw
                 ctx.s = ctx.s.copy(player = p.copy(hp = (p.hp + heal).coerceAtMost(p.maxHp)))
@@ -847,8 +912,12 @@ class CombatEngine(private val content: Content, private val effects: EffectAppl
                 else -> 0
             }
             when {
-                st.fresh -> statuses += st.copy(fresh = false)
-                st.turns > 1 -> statuses += st.copy(turns = st.turns - 1)
+                // Sersemleme yalnız atlanan turla tükenir (aşağıda ve act() güvencesinde).
+                st.effect == StatusEffects.STUN -> statuses += st.copy(fresh = false)
+                // `fresh` eylemi etkileyen durumlar içindir (DECISIONS #55). Tur hasarı ilk turda da vurduğu için
+                // süresi de düşer: düşmanlardaki gibi tam `turns` kez işler.
+                st.fresh && st.effect !in DOT_EFFECTS -> statuses += st.copy(fresh = false)
+                st.turns > 1 -> statuses += st.copy(turns = st.turns - 1, fresh = false)
             }
         }
         ctx.c = ctx.c.copy(
@@ -887,12 +956,7 @@ class CombatEngine(private val content: Content, private val effects: EffectAppl
         // Sersem oyuncunun turu atlanır.
         if (!ctx.over && ctx.c.pendingExecution == null && ctx.c.playerHas(StatusEffects.STUN)) {
             ctx.log(texts.format("savas_sersem"))
-            // Sersemleme bu atlanan turla tükenir (süresi 1'den uzunsa bir azalır).
-            ctx.c = ctx.c.copy(
-                playerStatuses = ctx.c.playerStatuses.mapNotNull {
-                    if (it.effect != StatusEffects.STUN) it else if (it.turns > 1) it.copy(turns = it.turns - 1) else null
-                },
-            )
+            consumeStun(ctx)
             enemyTurn(ctx)
             if (!ctx.over) endRound(ctx)
         }
@@ -969,7 +1033,14 @@ class CombatEngine(private val content: Content, private val effects: EffectAppl
                 bossDown = true
                 if ("kapi" in d.tags && e.level >= p0.level + 5) ctx.addVar("kapi_boss_solo_ust5", 1)
             }
-            if (e in killed) ctx.s = ctx.s.copy(flags = ctx.s.flags + "yenildi_${EnemyScaling.baseId(d.id)}")
+            if (e in killed) {
+                val base = EnemyScaling.baseId(d.id)
+                ctx.s = ctx.s.copy(flags = ctx.s.flags + "yenildi_$base")
+                // Türden biri öldürüldü: "kaçıp güçlenerek dönen" hafıza kapanır (bağışlama sayısı kalır).
+                ctx.s.enemyMemory[base]?.takeIf { it.fled > 0 }?.let { m ->
+                    ctx.s = ctx.s.copy(enemyMemory = ctx.s.enemyMemory + (base to m.copy(fled = 0)))
+                }
+            }
         }
         ctx.addVar("oldurme_sayisi", killed.size)
         // Düelloda (infazsız) yenilen NPC'ler ezilmiş sayılır; ölmezler.
@@ -1076,9 +1147,11 @@ class CombatEngine(private val content: Content, private val effects: EffectAppl
         if (c.pendingExecution != null) return CombatAction.Execute(EXEC_CLEAN)
         val p = state.player
         if (p.hp * 100 / p.maxHp < 35 && !c.minorUsed) {
-            content.items.values.filter { it.type == ItemType.CONSUMABLE && (it.use?.hp ?: 0) > 0 && p.itemCount(it.id) > 0 }.maxByOrNull { it.use!!.hp }?.let {
-                return CombatAction.UseItem(it.id)
-            }
+            // Tüm eşya tablosu değil, çanta taranır; eşit iyileştirmede kimlik sırası (belirlenimci).
+            p.inventory.entries
+                .mapNotNull { (id, n) -> content.items[id]?.takeIf { n > 0 && it.type == ItemType.CONSUMABLE && (it.use?.hp ?: 0) > 0 } }
+                .maxWithOrNull(compareBy<com.yukselis.engine.system.ItemDef> { it.use!!.hp }.thenByDescending { it.id })
+                ?.let { return CombatAction.UseItem(it.id) }
         }
         val target = c.living.minByOrNull { it.hp } ?: return CombatAction.Defend
         val skill = p.skills.mapNotNull { s -> content.skills[s.id]?.let { s to it } }
@@ -1154,7 +1227,39 @@ class CombatEngine(private val content: Content, private val effects: EffectAppl
         /** İçerikte izin verilen zaaf etiketleri. */
         val WEAKNESS_TAGS = setOf("ates", "buz", "simsek", "isik", "karanlik", "delici", "fiziksel", "zihin", "ses", "ruzgar", "goz")
 
-        private val SENTENCE_START = Regex("(^|[.!?]\\s+)([a-z])")
+        /** Tur hasarı veren durumlar. */
+        val DOT_EFFECTS = setOf(StatusEffects.BLEED, StatusEffects.POISON, StatusEffects.BURN)
+
+        /** Ölçekli tanım önbelleğinin tavanı (aşılınca boşalır). */
+        private const val SCALED_CACHE_LIMIT = 4096
+
+        /** Söz (ikna, tehdit) yalnız zeki, boss olmayan, adsız düşmanı savaştan çıkarabilir. */
+        fun talkable(def: EnemyDef): Boolean =
+            def.intelligent && !def.boss && !def.id.startsWith(com.yukselis.engine.npc.NpcEngine.ENEMY_PREFIX)
+
+        /**
+         * Cümle başlarındaki küçük ASCII harfi büyütür: metnin başı ya da `.`, `!`, `?` ve boşluktan sonra
+         * (eski SENTENCE_START düzenli ifadesiyle aynı sonuç). Değişiklik yoksa aynı nesneyi döndürür.
+         */
+        fun capitalizeSentences(s: String): String {
+            var out: StringBuilder? = null
+            var start = true
+            var punct = false
+            for (i in s.indices) {
+                val ch = s[i]
+                if (start && ch in 'a'..'z') {
+                    val b = out ?: StringBuilder(s).also { out = it }
+                    b.setCharAt(i, ch.uppercaseChar())
+                }
+                val space = ch == ' ' || ch in '\t'..'\r'
+                when {
+                    ch == '.' || ch == '!' || ch == '?' -> { punct = true; start = false }
+                    space && punct -> start = true
+                    else -> { punct = false; start = false }
+                }
+            }
+            return out?.toString() ?: s
+        }
 
         const val VAR_GAP_BREAKS = "kademe_kirma"
         /** "Kademe Kıran" unvan zinciri: kaçıncı kademe kırmada hangi unvan. */

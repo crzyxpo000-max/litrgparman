@@ -92,8 +92,32 @@ object CombatMath {
     fun isCrush(playerLevel: Int, playerGrade: Grade, enemyLevel: Int, enemyGrade: Grade): Boolean =
         enemyGrade < playerGrade || (enemyLevel * 2 <= playerLevel && playerLevel - enemyLevel >= 5)
 
-    /** Korku: İRD kontrolü (d20 + İRD ≥ 15); başarısızsa saldırılamaz. */
-    fun fearCheck(wil: Int, d20: Int): Boolean = d20 + wil >= 15
+    /**
+     * Eşik zarı (Analiz, Konuş, Tehdit, Korku): d20 + stat ≥ eşik + seviye / 2. İki stat da ≤ 20 iken birebir bu
+     * formüldür; üstünde stat ve seviye terimi [statScale] ile küçültülür (isabet ve kaçışla aynı ölçek), yoksa yüksek
+     * seviyede yüzlerce puanlık stat sabit eşiği her zaman geçer. `opposing`: karşı tarafın ilgili statı.
+     */
+    fun statCheck(d20: Int, stat: Int, opposing: Int, threshold: Int, level: Int = 0, bonus: Int = 0): Boolean {
+        val scale = statScale(stat, opposing)
+        return d20 + bonus + stat / scale >= threshold + (level / 2) / scale
+    }
+
+    const val ANALYZE_THRESHOLD = 8
+    const val PERSUADE_THRESHOLD = 12
+    const val THREATEN_THRESHOLD = 14
+    const val FEAR_THRESHOLD = 15
+
+    /** Yaralı (canı %30'un altında) düşmanı ikna etmek kolaydır. */
+    const val PERSUADE_WOUNDED_BONUS = 4
+
+    /** Geri dönen zeki düşmanın güçlenmesinde sayılan en fazla kaçış. */
+    const val MEMORY_CAP = 3
+
+    /**
+     * Korku: İRD kontrolü (d20 + İRD ≥ 15); başarısızsa saldırılamaz. `opposing`: karşı tarafın İRD'si (ölçek için;
+     * düşük statlarda etkisiz).
+     */
+    fun fearCheck(wil: Int, d20: Int, opposing: Int = 0): Boolean = statCheck(d20, wil, opposing, FEAR_THRESHOLD)
 
     /** Kanama: her tur maks. HP'nin %3'ü. */
     fun bleedDamage(maxHp: Int): Int = (maxHp * 0.03).roundToInt().coerceAtLeast(1)

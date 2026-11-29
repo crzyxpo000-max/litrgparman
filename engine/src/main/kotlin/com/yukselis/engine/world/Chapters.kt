@@ -109,7 +109,7 @@ data class ChapterDef(
     val preparations: List<PreparationDef> = emptyList(),
 ) {
     val operationEvents: List<String> get() = operations.flatMap { it.events }
-    val managed: Set<String> get() = (brief + operationEvents + bottleneck).toSet()
+    val managed: Set<String> by lazy { (brief + operationEvents + bottleneck).toSet() }
 }
 
 data class ChapterTable(
@@ -119,9 +119,19 @@ data class ChapterTable(
 ) {
     val isEmpty: Boolean get() = chapters.isEmpty()
 
-    fun get(no: Int): ChapterDef? = chapters.firstOrNull { it.no == no }
+    /** Bölüm numarasına göre dizin (aynı numara iki kez yazılmışsa ilki: eski doğrusal taramayla aynı sonuç). */
+    private val byNo: Map<Int, ChapterDef> by lazy {
+        buildMap { chapters.forEach { putIfAbsent(it.no, it) } }
+    }
 
-    fun next(no: Int): ChapterDef? = chapters.firstOrNull { it.no > no }
+    /** Her bölümün ardılı: listede numarası ondan büyük ilk bölüm. */
+    private val nextByNo: Map<Int, ChapterDef?> by lazy {
+        chapters.associate { c -> c.no to chapters.firstOrNull { it.no > c.no } }
+    }
+
+    fun get(no: Int): ChapterDef? = byNo[no]
+
+    fun next(no: Int): ChapterDef? = if (no in nextByNo) nextByNo[no] else chapters.firstOrNull { it.no > no }
 
     /** Günün düştüğü bölüm (eski kayıt geçişi ve ana yay düğümlerinin bölümü). */
     fun forDay(day: Int): ChapterDef? = chapters.lastOrNull { it.open <= day } ?: chapters.firstOrNull()

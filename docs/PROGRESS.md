@@ -12,6 +12,16 @@ Görev tanımı: `CLAUDE_CODE_GOREV.md`
 - Emülatör: `Medium_Phone_API_36.0` (`emulator -avd Medium_Phone_API_36.0`), adb ile kurulum.
 - OneDrive kilidi yüzünden lint ara sıra "dosya kullanılıyor" der: `./gradlew --stop` ve tekrar.
 
+## Kod incelemesi: hata ve hız düzeltmeleri (2026-11-27)
+- [x] Motor ve uygulama beş alanda gözden geçirildi (savaş, dünya/NPC, hikaye çekirdeği, içerik/kayıt, arayüz); bulguların tamamı
+      düzeltildi (DECISIONS #197–#208): Konuş/Kaç sınırları, ölçekli eşik zarları, bölüm açılışında üsse çağrı, üs bölgesinde kapı yok,
+      sakin gün tetikleyicisi, kaydet/yükle sonrası aynı rastgelelik, giden NPC'ler, savaşta Çanta, geçmiş sahnelerin sadakati,
+      perde başında Dikkat eşikleri, kayıt kuyruğu ve atomik yazma, çift dokunuş koruması, tembel görünümler, konumlu içerik hataları
+- [x] 80 yeni test (`SavasDuzeltmeTest`, `DunyaNpcDuzeltmeTest`, `HikayeCekirdekTest`, `IcerikBicimTest`, `SaveManagerTest`); `check.sh` geçti
+- [x] Simülatör 1000 oynanış: hakimiyet %72,6, sonlar %6,4–%19,1, kristal kilitlenme %11,0
+- [x] Emülatörde duman testi (daktilo, önceki sahneler, ilk savaş, üs); release derlemesi R8 ile derlendi (5,7 MB, imzasız)
+- [ ] Açık: release derlemesi ve arayüz değişiklikleri gerçek cihazda elle denenmedi (liste `DEVIR.md`'de)
+
 ## Paket 6–9 incelemesi ve düzeltmeler (2026-11-26)
 - [x] Paket 6–9 gözden geçirildi (kod, içerik TR/EN, denge, emülatör); düzeltmeler DECISIONS #194–#196: lisans metinleri yeniden
       APK'da, YAML yedek yolu kaldırıldı, Tehlike koşulu sayaçlara bağlandı, Elif'in ikinci teklifi açık retten sonra gelmez,

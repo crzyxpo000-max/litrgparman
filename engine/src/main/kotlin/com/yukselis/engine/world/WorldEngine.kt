@@ -182,7 +182,8 @@ class WorldEngine(
         val dealt = dealHand(s.copy(chapterPhase = phaseAfterChecks(s)))
         // Bölüm erken bitti ve üste yapacak bir şey kalmadı: sakin günler sonraki bölümün açılışına kadar kendiliğinden
         // geçer (Paket 2, kullanıcı kararı). Vadesi gelen tohum ya da ana yay düğümü atlamayı durdurur.
-        if (dealt.chapterPhase == ChapterPhase.DONE && dealt.dayState.hand.isEmpty()) {
+        // Eylem hakkı bittiği için boş kalan el "yapacak şey yok" demek değildir: gün Kamp'la biter (DECISIONS #158).
+        if (dealt.chapterPhase == ChapterPhase.DONE && dealt.dayState.hand.isEmpty() && dealt.dayState.slotsLeft > 0) {
             restUntilNextChapter(dealt, notices)?.let { return it }
         }
         return Result(dealt, notices)
@@ -195,7 +196,8 @@ class WorldEngine(
     internal fun restUntilNextChapter(state: WorldState, notices: MutableList<Notice>): Result? {
         val next = chapters.next(state.chapter) ?: return null
         if (state.day >= next.open) return null
-        if (director.dueSeed(state) != null || director.dueElsewhere(state).isNotEmpty() || storyWaiting(state)) return null
+        // Gidilemeyen bir bölgede bekleyen tohum kart olamaz: sakin günleri de durdurmaz.
+        if (director.dueSeed(state) != null || reachableElsewhere(state).isNotEmpty() || storyWaiting(state)) return null
         var s = state
         var passed = 0
         val dueBefore = s.seeds.filter { it.dueDay <= s.day }.toSet()
@@ -206,7 +208,7 @@ class WorldEngine(
             s = day.state
             passed++
             notices += day.notices.filter { it.kind == NoticeKind.WARNING }
-            val newSeed = (listOfNotNull(director.dueSeed(s)) + director.dueElsewhere(s)).firstOrNull { it !in dueBefore }
+            val newSeed = (listOfNotNull(director.dueSeed(s)) + reachableElsewhere(s)).firstOrNull { it !in dueBefore }
             if (newSeed != null || storyWaiting(s)) break
         }
         if (passed == 0) return null
@@ -278,13 +280,18 @@ class WorldEngine(
             return startEvent(s.copy(seeds = s.seeds - seed), seed.eventId, consumeSlot = false, focus = seed.npc, reminder = reminderOf(s, seed))
         }
         // Başka bölgede geçen tohum uzun süre oynanmadıysa (hikaye ipliği kaybolmasın) oraya bir yan görev açılır.
-        director.dueElsewhere(s).firstOrNull { it.dueDay <= s.day - SEED_PATIENCE_DAYS }?.let { seed ->
-            content.events[seed.eventId]?.let { e -> missionRegionOf(s, e) }?.let { region ->
-                return beginMission(s, MissionKind.SIDE, region, listOf(seed.eventId), consumeSlot = false)
-            }
+        // Sabrı dolan ilk tohumun bölgesine gidilemiyorsa sıradaki gidilebilen tohum açılır (iplik tıkanmasın).
+        for (seed in director.dueElsewhere(s)) {
+            if (seed.dueDay > s.day - SEED_PATIENCE_DAYS) continue
+            val region = content.events[seed.eventId]?.let { e -> missionRegionOf(s, e) } ?: continue
+            return beginMission(s, MissionKind.SIDE, region, listOf(seed.eventId), consumeSlot = false)
         }
         return if (s != state) Result(dealHand(s), emptyList()) else null
     }
+
+    /** Başka bölgede bekleyen, vadesi gelmiş tohumlardan oyuncunun şu an gidebildikleri (kart olabilenler). */
+    private fun reachableElsewhere(s: WorldState): List<Seed> =
+        director.dueElsewhere(s).filter { seed -> content.events[seed.eventId]?.let { missionRegionOf(s, it) } != null }
 
     /** Üste zorunlu gelen düğüm: burada geçiyorsa hemen, başka bölgedeyse oraya bir yan görev (varış + olay). */
     private fun startHere(s: WorldState, e: EventDef): Result {
@@ -299,10 +306,16 @@ class WorldEngine(
         while (true) {
             val next = chapters.next(s.chapter) ?: return s
             val cur = chapters.get(s.chapter)
-            // Takılmaya karşı: bölüm sonundan epey sonra hâlâ bitmediyse yine de ilerlenir.
-            val stuck = cur != null && s.day > cur.end + STUCK_DAYS
+            // Takılmaya karşı: bölüm sonundan epey sonra hâlâ bitmediyse yine de ilerlenir. Geç açılmış bölüm (oyuncu
+            // açılış gününde üste değildi) takılmış sayılmaz: süre, bölümün gerçekten açıldığı günden de sayılır; yoksa
+            // az önce açılan bölüm brifingi oynanmadan atlanırdı.
+            val openedOn = if (s.variable(CHAPTER_OPENED_NO_VAR) == s.chapter) s.variable(CHAPTER_OPENED_DAY_VAR) else 0
+            val stuck = cur != null && s.day > cur.end + STUCK_DAYS && s.day > openedOn + STUCK_DAYS
             if (s.day < next.open || (s.chapterPhase != ChapterPhase.DONE && !stuck && cur != null)) return s
-            s = s.copy(chapter = next.no, chapterPhase = ChapterPhase.BRIEF, vars = s.vars - OP_REQUEST_VAR)
+            s = s.copy(
+                chapter = next.no, chapterPhase = ChapterPhase.BRIEF,
+                vars = s.vars - OP_REQUEST_VAR + mapOf(CHAPTER_OPENED_NO_VAR to next.no, CHAPTER_OPENED_DAY_VAR to s.day),
+            )
             // Yeni perdenin üssü (Öğretici kampı → Sığınak): üsteyken oyuncu oraya geçer.
             if (s.mission == null) base(s)?.let { s = s.copy(region = it) }
             notices += Notice(NoticeKind.QUEST, texts.formatL("bolum_basladi", "n" to LText("${next.no}", "${next.no}"), "title" to next.title), listOf(next.goal))
@@ -390,17 +403,20 @@ class WorldEngine(
             return state.copy(dayState = state.dayState.copy(hand = emptyList()))
         }
         val rng = Rng(state.rngState)
-        val hand = director.deal(state, rng, n = Director.handSize(state)).toMutableList()
-        if (chapterMode && state.mission == null) {
-            val elsewhere = director.dueElsewhere(state).map { it.eventId }.distinct()
-                .filter { id -> content.events[id]?.let { missionRegionOf(state, it) } != null }
-                .take(MISSION_CARDS)
+        val atBase = chapterMode && state.mission == null
+        // Üste havuz bir kez taranır: buradaki kartlar da başka bölgelerin görev kartları da aynı aday listesinden çıkar.
+        val all = if (atBase) director.candidates(state, anywhere = true) else null
+        val hand = (
+            if (all != null) director.dealFrom(director.here(state, all), rng, Director.handSize(state))
+            else director.deal(state, rng, n = Director.handSize(state))
+            ).toMutableList()
+        if (all != null) {
+            val elsewhere = reachableElsewhere(state).map { it.eventId }.distinct().take(MISSION_CARDS)
             hand += elsewhere
             val more = MISSION_CARDS - elsewhere.size
             if (more > 0) {
-                hand += director.deal(state, rng, n = more, anywhere = true) { e ->
-                    e.id !in hand && !director.fitsLocation(state, e) && missionRegionOf(state, e) != null
-                }
+                val fits = director.locationRule(state)
+                hand += director.dealFrom(all.filter { (e, _) -> e.id !in hand && !fits(e) && missionRegionOf(state, e) != null }, rng, more)
             }
         }
         return state.copy(rngState = rng.state, dayState = state.dayState.copy(hand = hand.distinct()))
@@ -446,10 +462,16 @@ class WorldEngine(
         // Perde geçişinde yeni bölgeler kayda eklenir (eski kayıtlar ve Perde 2+ bölgeleri).
         val missing = content.regions.values.filter { it.id !in s.regions }
         if (missing.isNotEmpty()) s = s.copy(regions = s.regions + missing.associate { it.id to RegionState(it.id, it.baseDanger, it.control) })
-        val regions = s.regions.mapValues { (id, r) ->
-            val def = content.regions[id] ?: return@mapValues r
+        // Kapı bir görev etkinliğidir (keşifte girilir): üs bölgesinde kapı doğmaz; eski kayıtlardan kalanlar taşma
+        // cezası olmadan sessizce kalkar (girilemeyen kapı her seferinde taşıyordu).
+        val home = if (chapterMode) base(s) else null
+        // Bölgeler sabit sırayla (kimliğe göre) işlenir: zar tüketimi kayıttaki eşleme sırasına bağlı olmasın (yeni oyun
+        // regions.yaml sırasını, yüklenen kayıt alfabetik sırayı taşır).
+        val regions = s.regions.keys.sorted().associateWith { id ->
+            val r = s.regions.getValue(id)
+            val def = content.regions[id] ?: return@associateWith r
             // Yalnızca bu perdede canlı bölgelerde kapı doğar ve taşar (Öğretici Katman Perde 1'de kapanır).
-            if (!def.liveIn(s.act)) return@mapValues if (r.gates.isEmpty()) r else r.copy(gates = emptyList())
+            if (!def.liveIn(s.act) || id == home) return@associateWith if (r.gates.isEmpty()) r else r.copy(gates = emptyList())
             var region = r
             // Taşma: vaktinde kapatılmayan kapı bölgeye canavar salar.
             val overflowed = region.gates.filter { it.deadline < s.day }
@@ -477,11 +499,28 @@ class WorldEngine(
         )
         notices += Notice(NoticeKind.SYSTEM, texts.format("gun_basladi", "day" to s.day, "n" to slots))
         if (chapterMode && advance) {
+            s = chapterRecall(s, notices)
             val d = deadlineCheck(s)
             s = d.state
             notices += d.notices
         }
         return Result(s, notices)
+    }
+
+    /**
+     * Yeni bölümün açılış günü geldi ve oyuncu keşifte: sabah üsse çağrılır, brifing gününde oynanır (bölüm üste açılır;
+     * çağrılmasa oyuncu dönene kadar açılmaz, son tarihler de kaçardı). Gece geçtiği için zorunlu olay kilidi de açılır.
+     * Operasyon ve yan görev kesilmez; onlar bitince bölüm açılır.
+     */
+    private fun chapterRecall(state: WorldState, notices: MutableList<Notice>): WorldState {
+        // AFTER: darboğaz üste bekliyor; çağrılmazsa takılma koruması onu atlayıp sonraki bölümü açardı.
+        val closing = state.chapterPhase == ChapterPhase.DONE || state.chapterPhase == ChapterPhase.AFTER
+        if (!closing || state.mission?.kind != MissionKind.EXPLORE) return state
+        val next = chapters.next(state.chapter) ?: return state
+        if (state.day < next.open) return state
+        notices += Notice(NoticeKind.QUEST, texts.format("bolum_cagri"))
+        val back = returnHome(state, auto = false, notices = notices)
+        return back.copy(dayState = back.dayState.copy(forcedLock = false))
     }
 
     /**
@@ -692,7 +731,7 @@ class WorldEngine(
             passed++
             // Ara günlerin rutin bildirimleri (gün başladı, yeni Günlük Görev) gösterilmez; uyarılar kalır.
             notices += if (passed == days) day.notices else day.notices.filter { it.kind == NoticeKind.WARNING }
-            val newSeed = (listOfNotNull(director.dueSeed(s)) + director.dueElsewhere(s)).firstOrNull { it !in dueBefore }
+            val newSeed = (listOfNotNull(director.dueSeed(s)) + reachableElsewhere(s)).firstOrNull { it !in dueBefore }
             if (newSeed != null) { seedStop = newSeed; break }
             if (storyWaiting(s)) { storyStop = true; break }
             if (passed == cut) break
@@ -911,11 +950,14 @@ class WorldEngine(
             done++
         }
         val last = range.first + done - 1
-        s = s.copy(vars = s.vars + mapOf(FAST_VARIANT_VAR to Rng(s.rngState).nextInt(3), FAST_LAST_VAR to last))
+        val variantRng = Rng(s.rngState)
+        s = s.copy(vars = s.vars + mapOf(FAST_VARIANT_VAR to variantRng.nextInt(3), FAST_LAST_VAR to last), rngState = variantRng.state)
         val summary = fastClimbNotice(range.first, last, hpBefore - s.player.hp)
         // Kat anı varsa özet sahnesinin yerini alır; özet satırı anın ilk paragrafı olur (DECISIONS #148).
-        towerMoment(s, range.first..last)?.let { (st, id) ->
-            val started = startEvent(st, id, consumeSlot = false, reminder = summary.title)
+        val moment = rollTowerMoment(s, range.first..last)
+        s = moment.state
+        moment.eventId?.let { id ->
+            val started = startEvent(s, id, consumeSlot = false, reminder = summary.title)
             return Result(started.state, kept + started.notices)
         }
         if (FAST_EVENT !in content.events) return finishSlot(s, kept + summary)
@@ -1128,8 +1170,10 @@ class WorldEngine(
         if (chapterMode) s = s.copy(dayState = s.dayState.copy(forcedLock = true))
         // Kule katı geçildi: bazen bir kat anı (DECISIONS #148).
         if (floor > 0 && s.variable(EffectApplier.TOWER_VAR) >= floor) {
-            towerMoment(s, floor..floor)?.let { (st, id) ->
-                val started = startEvent(st, id, consumeSlot = false)
+            val moment = rollTowerMoment(s, floor..floor)
+            s = moment.state
+            moment.eventId?.let { id ->
+                val started = startEvent(s, id, consumeSlot = false)
                 return Result(started.state, settled.notices + started.notices)
             }
         }
@@ -1142,24 +1186,34 @@ class WorldEngine(
      * en çok bir kez [TOWER_MOMENT_CHANCE] olasılıkla `kule_an` etiketli, koşulu tutan ve son [TOWER_MOMENT_COOLDOWN]
      * günde görülmemiş bir varyasyon. Seçilen olay ve güncellenmiş durum (görülme günleri kaydedilir) ya da null.
      */
-    fun towerMoment(state: WorldState, floors: IntRange): Pair<WorldState, String>? {
+    fun towerMoment(state: WorldState, floors: IntRange): Pair<WorldState, String>? =
+        rollTowerMoment(state, floors).let { m -> m.eventId?.let { m.state to it } }
+
+    /** Kat anı çekilişinin sonucu: an çıkmasa da ilerlemiş zar durumu taşınır (aynı zar iki kez kullanılmasın). */
+    data class TowerMoment(val state: WorldState, val eventId: String?)
+
+    fun rollTowerMoment(state: WorldState, floors: IntRange): TowerMoment {
         val first = floors.firstNotNullOfOrNull { f ->
             (FIRST_CLEAR_PREFIX + f).takeIf { id -> id in content.events && id !in state.dayState.seen && director.eligible(state, content.events.getValue(id), anywhere = true) }
         }
-        if (first != null) return markMoment(state, first) to first
-        if (state.variable(MOMENT_DAY_VAR) == state.day + 1) return null
+        if (first != null) return TowerMoment(markMoment(state, first), first)
+        if (state.variable(MOMENT_DAY_VAR) == state.day + 1) return TowerMoment(state, null)
         val rng = Rng(state.rngState)
         val roll = rng.chance(TOWER_MOMENT_CHANCE)
         val s = state.copy(rngState = rng.state)
-        if (!roll) return null
-        val pool = content.events.values.filter { e ->
-            MOMENT_TAG in e.tags && director.eligible(s, e, anywhere = true) &&
+        if (!roll) return TowerMoment(s, null)
+        val pool = momentEvents.filter { e ->
+            director.eligible(s, e, anywhere = true) &&
                 s.variable(MOMENT_SEEN_PREFIX + e.id).let { seen -> seen == 0 || s.day - (seen - 1) >= TOWER_MOMENT_COOLDOWN }
-        }.sortedBy { it.id }
-        if (pool.isEmpty()) return null
-        val r2 = Rng(s.rngState)
-        val pick = pool[r2.nextInt(pool.size)]
-        return markMoment(s.copy(rngState = r2.state), pick.id) to pick.id
+        }
+        if (pool.isEmpty()) return TowerMoment(s, null)
+        val pick = pool[rng.nextInt(pool.size)]
+        return TowerMoment(markMoment(s.copy(rngState = rng.state), pick.id), pick.id)
+    }
+
+    /** `kule_an` etiketli olaylar, kimliğe göre sıralı (bir kez kurulur). */
+    private val momentEvents: List<EventDef> by lazy {
+        content.events.values.filter { MOMENT_TAG in it.tags }.sortedBy { it.id }
     }
 
     /** Kat anının görülme günü (gün + 1; 0 = hiç) ve o günün anı kaydedilir. */
@@ -1227,6 +1281,10 @@ class WorldEngine(
 
         /** Bölüm sonundan bu kadar gün sonra hâlâ bitmemiş bölüm yine de ilerler (takılma koruması). */
         const val STUCK_DAYS = 5
+
+        /** Şimdiki bölümün gerçekten açıldığı gün (ve hangi bölüm için yazıldığı): geç açılan bölüm takılmış sayılmasın. */
+        const val CHAPTER_OPENED_DAY_VAR = "_bolum_acilis_gunu"
+        const val CHAPTER_OPENED_NO_VAR = "_bolum_acilis_no"
 
         /** Üsteki fırsat elinde başka bölgede geçen görev kartı sayısı (en çok). */
         const val MISSION_CARDS = 2

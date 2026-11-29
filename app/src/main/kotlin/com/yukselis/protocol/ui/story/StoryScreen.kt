@@ -57,6 +57,9 @@ import com.yukselis.protocol.ui.components.systemWindow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalConfiguration
@@ -101,6 +104,8 @@ fun StoryScreen(
     modifier: Modifier = Modifier,
     ending: com.yukselis.engine.story.EndingView? = null,
     showDanger: Boolean = true,
+    hasHistory: Boolean = scene.history.isNotEmpty(),
+    history: () -> List<com.yukselis.engine.story.PassageView> = { scene.history },
 ) {
     val fullText = scene.current.paragraphs.joinToString("\n\n")
     val textLength by rememberUpdatedState(fullText.length)
@@ -127,8 +132,16 @@ fun StoryScreen(
         freshNotices.isNotEmpty() -> HapticCue.SYSTEM
         else -> null
     }
+    // Yeni pasajda bir kez: titreşim ve en başa kaydırma. Ekran döndürülünce / tema değişince (Activity yeniden kurulur)
+    // aynı pasaj için yinelenmez; liste konumu rememberLazyListState ile geri gelir.
+    var enteredKey by rememberSaveable { mutableStateOf("") }
+    val listState = rememberLazyListState()
     LaunchedEffect(passageKey) {
+        if (enteredKey == passageKey) return@LaunchedEffect
+        enteredKey = passageKey
         if (hapticCue != null) view.playCue(hapticCue, haptics)
+        // Her yeni sahne en baştan okunur.
+        listState.scrollToItem(0)
     }
 
     // Seçenekler, "metni göster" düğmesinin yerinde belirir: aynı yere yapılan ikinci dokunuş yanlışlıkla
@@ -143,9 +156,6 @@ fun StoryScreen(
     val choose: (String) -> Unit = { if (armed) onChoose(it) }
     val hubAct: (HubAction) -> Unit = { if (armed) onHub(it) }
 
-    // Her yeni sahne en baştan okunur.
-    val listState = rememberLazyListState()
-    LaunchedEffect(passageKey) { listState.scrollToItem(0) }
     var showHistory by rememberSaveable { mutableStateOf(false) }
     val hubUi = rememberHubUi()
     val hubScene = scene.hub
@@ -162,7 +172,7 @@ fun StoryScreen(
                 .fillMaxSize()
                 .clickable(interactionSource = skip, indication = null, enabled = !finished, onClickLabel = stringResource(R.string.a11y_skip_text)) { finished = true },
         ) {
-            if (scene.history.isNotEmpty()) {
+            if (hasHistory) {
                 item(key = "earlier") {
                     TextButton(onClick = { showHistory = true }, contentPadding = PaddingValues(horizontal = 0.dp)) {
                         Icon(Icons.Filled.KeyboardArrowUp, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -204,11 +214,30 @@ fun StoryScreen(
             }
 
             item(key = "text-$passageKey") {
-                val visible = if (finished) fullText else fullText.take(shown)
+                // Daktilo: metnin tamamı bir kez yerleştirilir (satırlar baştan bellidir, sözcükler satır değiştirmez);
+                // yazılmamış kısım yalnız çizimde kırpılır. `shown` yalnız çizim aşamasında okunur: her adımda yeniden
+                // bileşim ve yeniden yerleşim olmaz.
+                val layout = remember(passageKey) { arrayOfNulls<TextLayoutResult>(1) }
                 Text(
-                    text = visible,
+                    text = fullText,
                     style = GameType.narration,
                     color = MaterialTheme.colorScheme.onBackground,
+                    onTextLayout = { layout[0] = it },
+                    modifier = Modifier.drawWithContent {
+                        val l = layout[0]
+                        if (finished || l == null) {
+                            if (finished) drawContent()
+                            return@drawWithContent
+                        }
+                        val n = shown.coerceIn(0, l.layoutInput.text.length)
+                        val line = l.getLineForOffset(n)
+                        val top = l.getLineTop(line)
+                        // Tamamlanmış satırlar, sonra yazılmakta olan satırın imlece kadarki kısmı.
+                        clipRect(0f, 0f, size.width, top) { this@drawWithContent.drawContent() }
+                        clipRect(0f, top, l.getHorizontalPosition(n, usePrimaryDirection = true), l.getLineBottom(line)) {
+                            this@drawWithContent.drawContent()
+                        }
+                    },
                 )
             }
 
@@ -281,14 +310,15 @@ fun StoryScreen(
                 color = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
             )
-            val historyState = rememberLazyListState(initialFirstVisibleItemIndex = (scene.history.size - 1).coerceAtLeast(0))
+            val past = remember(scene.current.sceneId, turn) { history() }
+            val historyState = rememberLazyListState(initialFirstVisibleItemIndex = (past.size - 1).coerceAtLeast(0))
             LazyColumn(
                 state = historyState,
                 contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                itemsIndexed(scene.history, key = { i, p -> "h$i-${p.sceneId}" }) { i, passage ->
+                itemsIndexed(past, key = { i, p -> "h$i-${p.sceneId}" }) { i, passage ->
                     if (i > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f), modifier = Modifier.padding(bottom = 14.dp))
                     PastPassage(passage)
                 }

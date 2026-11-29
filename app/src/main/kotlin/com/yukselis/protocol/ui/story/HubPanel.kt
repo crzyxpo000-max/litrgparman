@@ -22,7 +22,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,19 +48,54 @@ import com.yukselis.protocol.ui.theme.GameType
 
 internal enum class HubDialog { GATES, TRAVEL, PREPARE, SKIP }
 
-/** Gün akışının pencere durumu: hikaye bölümü (kartlar) ve eylem çubuğu aynı pencereleri açar. */
+/**
+ * Gün akışının pencere durumu: hikaye bölümü (kartlar) ve eylem çubuğu aynı pencereleri açar. Ekran döndürülünce ya da
+ * sistem teması değişince (Activity yeniden kurulur) açık pencere kaybolmaz: durum [HubUiSaver] ile saklanır.
+ */
 class HubUi {
     internal var dialog by mutableStateOf<HubDialog?>(null)
 
-    /** Operasyon yaklaşırken üsten ayrılan eylem önce onay ister (DECISIONS #141). */
+    /** Operasyon yaklaşırken üsten ayrılan eylem önce onay ister (DECISIONS #141). Yalnız kart ve yolculuk bekler. */
     internal var pending by mutableStateOf<HubAction?>(null)
 
-    /** Operasyon düğmesi önce onay penceresi açar: tehdit, seviye, hazırlıklar, yoldaş görüşleri, uyarı (Paket 2). */
-    internal var confirmOp by mutableStateOf<OperationChoiceView?>(null)
+    /**
+     * Operasyon düğmesi önce onay penceresi açar: tehdit, seviye, hazırlıklar, yoldaş görüşleri, uyarı (Paket 2).
+     * Operasyonun sırası (`OperationChoiceView.index`) tutulur; pencere güncel görünümden çizilir.
+     */
+    internal var confirmOp by mutableStateOf<Int?>(null)
 }
 
+private const val PENDING_CARD = "card:"
+private const val PENDING_TRAVEL = "travel:"
+
+private val HubUiSaver = listSaver<HubUi, String>(
+    save = { ui ->
+        listOf(
+            ui.dialog?.name ?: "",
+            when (val p = ui.pending) {
+                is HubAction.Card -> PENDING_CARD + p.eventId
+                is HubAction.Travel -> PENDING_TRAVEL + p.region
+                else -> ""
+            },
+            ui.confirmOp?.toString() ?: "",
+        )
+    },
+    restore = { list ->
+        HubUi().apply {
+            dialog = HubDialog.entries.firstOrNull { it.name == list.getOrNull(0) }
+            val p = list.getOrNull(1) ?: ""
+            pending = when {
+                p.startsWith(PENDING_CARD) -> HubAction.Card(p.removePrefix(PENDING_CARD))
+                p.startsWith(PENDING_TRAVEL) -> HubAction.Travel(p.removePrefix(PENDING_TRAVEL))
+                else -> null
+            }
+            confirmOp = list.getOrNull(2)?.toIntOrNull()
+        }
+    },
+)
+
 @Composable
-fun rememberHubUi(): HubUi = remember { HubUi() }
+fun rememberHubUi(): HubUi = rememberSaveable(saver = HubUiSaver) { HubUi() }
 
 private fun leave(hub: HubView, ui: HubUi, onAction: (HubAction) -> Unit, a: HubAction) {
     if (hub.deadlineWarning != null) ui.pending = a else onAction(a)
@@ -94,7 +130,7 @@ fun HubStory(hub: HubView, ui: HubUi, onAction: (HubAction) -> Unit, showDanger:
         TipCard("hub", stringResource(R.string.tip_hub))
         if (hub.mustCamp) return@Column
         // Vurgulu operasyon (süre daralıyor, seviye yeterli) üstte; vurgusuz olan Fırsatlar'ın altına iner (Paket 2).
-        hub.operations.filter { it.emphasized }.forEach { op -> OperationButton(op) { ui.confirmOp = op } }
+        hub.operations.filter { it.emphasized }.forEach { op -> OperationButton(op) { ui.confirmOp = op.index } }
         if (hub.preparations.isNotEmpty()) {
             OutlinedButton(onClick = { ui.dialog = HubDialog.PREPARE }, modifier = Modifier.fillMaxWidth()) {
                 Text(pluralStringResource(R.plurals.hub_prepare_n, hub.preparations.size, hub.preparations.size), color = MaterialTheme.colorScheme.tertiary)
@@ -122,7 +158,7 @@ fun HubStory(hub: HubView, ui: HubUi, onAction: (HubAction) -> Unit, showDanger:
                 }
             }
         }
-        hub.operations.filter { !it.emphasized }.forEach { op -> OperationButton(op) { ui.confirmOp = op } }
+        hub.operations.filter { !it.emphasized }.forEach { op -> OperationButton(op) { ui.confirmOp = op.index } }
     }
 }
 
@@ -232,7 +268,8 @@ fun HubDialogs(hub: HubView, ui: HubUi, onAction: (HubAction) -> Unit) {
             text = { Text(hub.deadlineWarning ?: "") },
         )
     }
-    ui.confirmOp?.let { op ->
+    // Onaylanacak operasyon güncel görünümde yoksa (durum değişti) pencere çizilmez.
+    hub.operations.firstOrNull { it.index == ui.confirmOp }?.let { op ->
         OperationConfirmDialog(
             op = op,
             onConfirm = { ui.confirmOp = null; onAction(HubAction.EnterOperation(op.index)) },
@@ -319,12 +356,14 @@ private fun OperationConfirmDialog(op: OperationChoiceView, onConfirm: () -> Uni
 /** Zaman atlama: odak (gruplu liste) ve gün sayısı (1…en çok). */
 @Composable
 private fun SkipDialog(skip: SkipView, onDismiss: () -> Unit, onStart: (SkipFocus, Int) -> Unit) {
-    var chosen by remember { mutableStateOf<SkipFocusView?>(null) }
-    var days by remember { mutableIntStateOf(minOf(3, skip.maxDays)) }
+    // Seçilen odak listedeki sırasıyla saklanır (döndürmede kaybolmasın).
+    var chosenIndex by rememberSaveable { mutableIntStateOf(-1) }
+    val chosen: SkipFocusView? = skip.foci.getOrNull(chosenIndex)
+    var days by rememberSaveable { mutableIntStateOf(minOf(3, skip.maxDays)) }
     AppAlertDialog(
         onDismissRequest = onDismiss,
         confirmButton = {
-            TextButton(onClick = { chosen?.let { onStart(it.focus, days) } }, enabled = chosen != null) {
+            TextButton(onClick = { chosen?.let { onStart(it.focus, days.coerceIn(1, skip.maxDays)) } }, enabled = chosen != null) {
                 Text(pluralStringResource(R.plurals.hub_skip_start, days, days))
             }
         },
@@ -348,9 +387,9 @@ private fun SkipDialog(skip: SkipView, onDismiss: () -> Unit, onStart: (SkipFocu
                     items.forEach { f ->
                         val selected = chosen == f
                         if (selected) {
-                            Button(onClick = { chosen = f }, modifier = Modifier.fillMaxWidth()) { Text("✓ " + f.name) }
+                            Button(onClick = { chosenIndex = skip.foci.indexOf(f) }, modifier = Modifier.fillMaxWidth()) { Text("✓ " + f.name) }
                         } else {
-                            OutlinedButton(onClick = { chosen = f }, modifier = Modifier.fillMaxWidth()) { Text(f.name) }
+                            OutlinedButton(onClick = { chosenIndex = skip.foci.indexOf(f) }, modifier = Modifier.fillMaxWidth()) { Text(f.name) }
                         }
                     }
                 }

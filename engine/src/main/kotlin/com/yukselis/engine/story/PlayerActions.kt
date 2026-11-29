@@ -28,6 +28,8 @@ class PlayerActions(private val content: Content, private val effects: EffectApp
         val prompt = state.prompts.firstOrNull() ?: throw ActionRejected("Bekleyen istem yok")
         if (kind != null && (prompt.kind != kind || prompt.subject != subject)) throw ActionRejected("İstem değişti")
         if (optionId !in prompt.options) throw ActionRejected("'$optionId' bu istemin seçeneği değil")
+        // Geçersizleşen istemler (girdisi giden yetenek evrimi/kaynaştırma) ve bekleyen evrimin seçenekleri, istem
+        // çözüldükten sonra withTriggers → checkTriggers → refreshPrompts ile düzeltilir.
         val popped = state.copy(prompts = state.prompts.drop(1))
         val r = when (prompt.kind) {
             PromptKind.CLASS_OFFER -> chooseClass(popped, optionId)
@@ -62,6 +64,7 @@ class PlayerActions(private val content: Content, private val effects: EffectApp
 
     private fun evolve(state: WorldState, grade: Grade, optionId: String): EffectApplier.Result {
         val notices = mutableListOf<Notice>()
+        var justGranted: String? = null
         var s = state.withPlayer { it.copy(unlockedGrade = maxOf(it.unlockedGrade, grade)) }
         if (optionId == EffectApplier.GENERIC_EVOLUTION) {
             s = s.withPlayer { p ->
@@ -92,13 +95,15 @@ class PlayerActions(private val content: Content, private val effects: EffectApp
                 to = grade.ordinal,
             )
             def.skill?.let {
+                // Bu evrimde yeni kazanılan yeteneğin bedeli grantSkill'de ödendi; aşağıdaki döngü onu yeniden kesmez.
+                if (s.player.skill(it) == null) justGranted = it
                 val g = effects.grantSkill(s, it)
                 s = g.state
                 notices += g.notices
             }
         }
         // Ceza yeteneklerinin bedeli her kademede yeniden ödenir.
-        s.player.skills.mapNotNull { content.skills[it.id] }.filter { it.penalty.isNotEmpty() }.forEach { def ->
+        s.player.skills.mapNotNull { content.skills[it.id] }.filter { it.penalty.isNotEmpty() && it.id != justGranted }.forEach { def ->
             s = s.withPlayer { p ->
                 var stats = p.stats
                 def.penalty.forEach { (stat, d) -> stats = stats.plus(stat, d) }
@@ -188,6 +193,10 @@ class PlayerActions(private val content: Content, private val effects: EffectApp
     }
 
     fun useItem(state: WorldState, itemId: String): EffectApplier.Result {
+        // Savaşta eşya savaşın kurallarıyla kullanılır (tur başına tek küçük eylem, zehir iyileşmeyi yarılar):
+        // CombatEngine.useItem. Çanta buradan çağırırsa tur harcamadan sınırsız iyileşme olurdu.
+        if (state.combat != null) throw ActionRejected("Savaşta eşya savaş ekranından kullanılır")
+        if (state.dead || state.ended) throw ActionRejected("Oyun bitti; eşya kullanılamaz")
         val def = content.items[itemId] ?: throw ActionRejected("Tanımsız eşya: $itemId")
         val use = def.use
         if (def.type != ItemType.CONSUMABLE || use == null) throw ActionRejected("Bu eşya kullanılamaz")

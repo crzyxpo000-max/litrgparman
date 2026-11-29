@@ -314,7 +314,8 @@ class CombatTest {
         s = s.copy(combat = s.combat!!.copy(playerStatuses = listOf(com.yukselis.engine.combat.StatusInstance(StatusEffects.STUN, 1, fresh = true))))
         s = engine.combatAction(s, CombatAction.Attack(0), lang).state
         assertEquals(hp, s.combat!!.enemies.first().hp)
-        assertTrue(s.combat!!.round > round)
+        // Tam bir tur: açılış vuruşundaki sersemleme iki tur almamalı.
+        assertEquals(round + 1, s.combat!!.round)
         assertFalse(s.combat!!.playerHas(StatusEffects.STUN))
     }
 

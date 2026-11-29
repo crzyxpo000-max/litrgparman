@@ -1,10 +1,13 @@
 package com.yukselis.engine.world
 
 import com.yukselis.engine.content.ContentParser
-import com.yukselis.engine.content.YamlTree
 import com.yukselis.engine.core.Rng
 import com.yukselis.engine.core.WorldState
+import com.yukselis.engine.npc.NpcStatus
+import com.yukselis.engine.npc.ThresholdKind
 import com.yukselis.engine.story.Content
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import kotlin.math.abs
 import kotlin.math.pow
 
@@ -39,16 +42,28 @@ class Director(private val content: Content) {
      * Konum kuralı (DECISIONS #130): üste yalnız `us` ve üs bölgesindeki olaylar; keşif görevinde yalnız o bölgenin
      * ve `*` olayları; operasyon ve yan görevde havuzdan hiçbir şey (yalnız görevin kendi olayları).
      */
-    fun fitsLocation(state: WorldState, e: EventDef): Boolean {
-        if (content.chapters.isEmpty) return true
-        val w = e.where
-        val m = state.mission ?: return ChapterTable.BASE in w || base(state) in w
-        return m.kind == MissionKind.EXPLORE && (m.region in w || ChapterTable.ANYWHERE in w)
+    fun fitsLocation(state: WorldState, e: EventDef): Boolean = locationRule(state)(e)
+
+    /**
+     * Konum kuralının bu durum için çözülmüş hali: üs bir kez hesaplanır, olay başına yeniden değil (bütün havuz
+     * taranırken [fitsLocation] yerine bu kullanılır).
+     */
+    fun locationRule(state: WorldState): (EventDef) -> Boolean {
+        if (content.chapters.isEmpty) return { true }
+        val m = state.mission
+        if (m == null) {
+            val home = base(state)
+            return { e -> ChapterTable.BASE in e.where || home in e.where }
+        }
+        if (m.kind != MissionKind.EXPLORE) return { false }
+        return { e -> m.region in e.where || ChapterTable.ANYWHERE in e.where }
     }
 
     /** Olayın oyuncunun gidebileceği ilk bölgesi (üsteki görev kartı için); yoksa null. */
-    fun missionRegion(state: WorldState, e: EventDef, reachable: (String) -> Boolean): String? =
-        e.where.firstOrNull { it != ChapterTable.BASE && it != ChapterTable.ANYWHERE && it != base(state) && reachable(it) }
+    fun missionRegion(state: WorldState, e: EventDef, reachable: (String) -> Boolean): String? {
+        val home = base(state)
+        return e.where.firstOrNull { it != ChapterTable.BASE && it != ChapterTable.ANYWHERE && it != home && reachable(it) }
+    }
 
     /** Operasyon ve yan görev kuyruğundaki olay: gün ve yer denetimi yok, koşul ve NPC'ler var. */
     fun eligibleQueued(state: WorldState, e: EventDef): Boolean {
@@ -95,9 +110,26 @@ class Director(private val content: Content) {
             seed.eventId in content.chapters.managed || (!content.chapters.isEmpty && event?.mainArcDay != null) ||
             seed.dueDay <= state.day && (
                 event == null || !seedConditionHolds(state, seed) || (!event.repeatable && event.id in state.dayState.seen) ||
-                    !npcsAlive(state, event) || (seed.npc != null && state.npcs[seed.npc]?.alive == false)
+                    !npcsAlive(state, event) || (seed.npc != null && state.npcs[seed.npc]?.alive == false) ||
+                    staleThreshold(state, seed)
                 )
         }
+
+    /**
+     * Eşik tohumu artık anlamsız mı: NPC şehirden gittiyse (GONE) hiçbir eşik sahnesi oynanmaz; yanında yürüyen birini
+     * anlatan eşikler (kişisel görev, kaçış, itaat, ayrılık) NPC artık yoldaş değilse de düşer.
+     */
+    private fun staleThreshold(state: WorldState, seed: Seed): Boolean {
+        val id = seed.npc ?: return false
+        val kind = thresholdKindOf(seed.eventId, id) ?: return false
+        val npc = state.npcs[id] ?: return false
+        if (npc.status == NpcStatus.GONE) return true
+        return kind in COMPANION_THRESHOLDS && !npc.companion
+    }
+
+    /** Tohumun olayı bu NPC'nin bir eşik olayıysa (`esik_<tur>` ya da `esik_<tur>_<npc>`) türü; değilse null. */
+    fun thresholdKindOf(eventId: String, npc: String): ThresholdKind? =
+        ThresholdKind.entries.firstOrNull { eventId == it.genericEvent || eventId == "${it.genericEvent}_$npc" }
 
     data class Forced(val eventId: String, val seed: Seed?)
 
@@ -137,10 +169,14 @@ class Director(private val content: Content) {
     /** Tohum koşulları kayıtta metin olarak durur; her gün yeniden ayrıştırılmasın diye önbellek (QA P2-8). */
     private val seedConditions = java.util.concurrent.ConcurrentHashMap<String, Result<com.yukselis.engine.story.Condition>>()
 
+    /**
+     * Koşul metni `JsonObject.toString()` çıktısıdır (içerik ayrıştırıcısı ve NPC motoru öyle yazar): JSON olarak okunur,
+     * çalışma zamanında YAML ayrıştırıcısı yüklenmez. Okunamayan koşul tutmamış sayılır.
+     */
     fun seedConditionHolds(state: WorldState, seed: Seed): Boolean {
         val raw = seed.condition ?: return true
         val focused = state.copy(focusNpc = seed.npc ?: state.focusNpc)
-        val cond = seedConditions.getOrPut(raw) { runCatching { ContentParser.condition(YamlTree.parseObject(raw, "tohum koşulu"), content.endings) } }
+        val cond = seedConditions.getOrPut(raw) { runCatching { ContentParser.condition(SEED_JSON.parseToJsonElement(raw).jsonObject, content.endings) } }
         return cond.getOrNull()?.let { runCatching { it.test(focused) }.getOrDefault(false) } ?: false
     }
 
@@ -178,12 +214,41 @@ class Director(private val content: Content) {
         // (eski arcPriority çarpanı adaylarda hep 1,0'dı; QA P2-7).
         e.weight * tensionFit(state, e) * freshness(state, e) * bond(state, e)
 
-    /** Havuzdan seçilebilir olaylar (tohum/eşik olayları ve zorunlular hariç), puanlarıyla. */
-    fun candidates(state: WorldState, anywhere: Boolean = false): List<Pair<EventDef, Double>> =
+    /**
+     * Havuza girebilen olaylar (tohum/eşik, kamp, ana yay ve bölümün yönettiği olaylar hariç), kimliğe göre sıralı.
+     * İçerik değişmez olduğundan bir kez kurulur; her üs girişinde 500'ü aşkın olay yeniden süzülüp sıralanmaz.
+     */
+    private val pool: List<EventDef> by lazy {
         content.events.values
-            .filter { !it.seedOnly && !it.camp && it.mainArcDay == null && it.id !in content.chapters.managed && eligible(state, it, anywhere) }
+            .filter { !it.seedOnly && !it.camp && it.mainArcDay == null && it.id !in content.chapters.managed }
             .sortedBy { it.id }
-            .map { it to score(state, it) }
+    }
+
+    /** Perdeye göre havuz dilimi (perdesiz olaylar her dilimde); sıra [pool] ile aynıdır. */
+    private val poolByAct = java.util.concurrent.ConcurrentHashMap<Int, List<EventDef>>()
+
+    private fun poolFor(act: Int): List<EventDef> = poolByAct.getOrPut(act) { pool.filter { it.acts.isEmpty() || act in it.acts } }
+
+    /** Havuzdan seçilebilir olaylar (tohum/eşik olayları ve zorunlular hariç), puanlarıyla. */
+    fun candidates(state: WorldState, anywhere: Boolean = false): List<Pair<EventDef, Double>> {
+        // Önce ucuz yer denetimi, sonra gün/NPC/koşul (koşul sınaması en pahalı adım).
+        val placed = if (anywhere) poolFor(state.act) else poolFor(state.act).filter(hereRule(state))
+        return placed.filter { eligible(state, it, anywhere = true) }.map { it to score(state, it) }
+    }
+
+    /**
+     * Her yerdeki adaylardan ([candidates] `anywhere = true`) buraya uyanlar: `candidates(state)` ile aynı liste, havuzu
+     * ikinci kez taramadan (üsteki el: buradaki kartlar + başka bölgelerin görev kartları tek taramadan çıkar).
+     */
+    fun here(state: WorldState, all: List<Pair<EventDef, Double>>): List<Pair<EventDef, Double>> {
+        val rule = hereRule(state)
+        return all.filter { rule(it.first) }
+    }
+
+    private fun hereRule(state: WorldState): (EventDef) -> Boolean {
+        val fits = locationRule(state)
+        return { e -> (e.regions.isEmpty() || state.region in e.regions) && fits(e) }
+    }
 
     /** Fırsat eli: puanla ağırlıklı, yerine koymasız n kart. */
     fun deal(
@@ -193,8 +258,12 @@ class Director(private val content: Content) {
         tag: String? = null,
         anywhere: Boolean = false,
         filter: (EventDef) -> Boolean = { true },
-    ): List<String> {
-        val pool = candidates(state, anywhere).filter { (tag == null || tag in it.first.tags) && filter(it.first) }.toMutableList()
+    ): List<String> =
+        dealFrom(candidates(state, anywhere).filter { (tag == null || tag in it.first.tags) && filter(it.first) }, rng, n)
+
+    /** Hazır aday listesinden el dağıtır ([deal] ile aynı çekiliş; zar tüketimi de aynı). */
+    fun dealFrom(candidates: List<Pair<EventDef, Double>>, rng: Rng, n: Int): List<String> {
+        val pool = candidates.toMutableList()
         val hand = mutableListOf<String>()
         while (hand.size < n && pool.isNotEmpty()) {
             val total = pool.sumOf { it.second }
@@ -207,6 +276,12 @@ class Director(private val content: Content) {
     }
 
     companion object {
+        /** Tohum koşulu okuyucusu: eski kayıtlardaki elle yazılmış (tırnaksız) koşullar da okunsun diye hoşgörülü. */
+        private val SEED_JSON = Json { isLenient = true }
+
+        /** Yalnız yoldaşken anlamlı eşikler (`NpcEngine.thresholds` bunları yalnız yoldaşa eker). */
+        val COMPANION_THRESHOLDS = setOf(ThresholdKind.PERSONAL, ThresholdKind.FLEE, ThresholdKind.OBEY, ThresholdKind.DEPARTURE)
+
         const val HAND_SIZE = 3
 
         /** Perde 1'de el 2 kart (Paket 3, DECISIONS #163): Öğretici günleri 27 olayla tıka basa doluydu. */

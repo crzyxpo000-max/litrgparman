@@ -42,6 +42,7 @@ class StoryEngine(val content: Content) {
         const val NG_PLUS_FLAG = "yeni_dongu"
         const val NG_PLUS_STATS = 3
         const val LOOP_ENDING = "dongu"
+        private const val OPERATION_CACHE = 8
     }
 
     private val resolver = TokenResolver(content.names)
@@ -189,6 +190,8 @@ class StoryEngine(val content: Content) {
         val t = content.texts
         val npcs = content.npcs.values.mapNotNull { d ->
             val n = state.npcs[d.id]?.takeIf { it.known } ?: return@mapNotNull null
+            // Hatıralar NPC'nin kendi odağıyla çözülür; kopya hatıra başına değil NPC başına bir kez alınır.
+            val focused = state.copy(focusNpc = d.id)
             val status = buildList {
                 when {
                     !n.alive -> add(t.format("npc_durum_olu")[lang])
@@ -213,7 +216,7 @@ class StoryEngine(val content: Content) {
                 alive = n.alive,
                 companion = n.companion,
                 memories = n.memories.sortedWith(compareByDescending<com.yukselis.engine.npc.Memory> { it.day }.thenByDescending { kotlin.math.abs(it.weight) })
-                    .mapNotNull { m -> npcEngine.memoryText(d.id, m)?.let { text(it[lang], state.copy(focusNpc = d.id), lang) } }
+                    .mapNotNull { m -> npcEngine.memoryText(d.id, m)?.let { text(it[lang], focused, lang) } }
                     .distinct().take(MEMORY_SHOWN),
                 traits = n.traits.mapNotNull { content.traits[it]?.name?.get(lang) },
                 goal = npcEngine.goalName(state, d.id)?.get(lang)?.takeIf { n.alive },
@@ -252,10 +255,47 @@ class StoryEngine(val content: Content) {
     private fun gateView(g: com.yukselis.engine.world.Gate, state: WorldState, lang: Lang) = GateView(
         uid = g.uid,
         grade = g.grade.name,
-        enemies = g.enemies.mapNotNull { content.enemy(it)?.name?.get(lang) }.groupingBy { it }.eachCount()
+        // Yalnız ad gerekir: ölçekli başvuruda ("id@seviye") ölçeklenmiş tanım kurulmaz, temel düşmanın adı okunur.
+        enemies = g.enemies.mapNotNull { enemyName(it)?.get(lang) }.groupingBy { it }.eachCount()
             .entries.joinToString(", ") { (n, k) -> if (k > 1) "$n ×$k" else n },
         daysLeft = g.deadline - state.day,
     )
+
+    /** Düşman başvurusunun adı; ölçekleme adı değiştirmez, bu yüzden temel tanımdan okunur. */
+    private fun enemyName(ref: String): LText? =
+        (content.enemies[ref] ?: content.enemies[com.yukselis.engine.combat.EnemyScaling.baseId(ref)])?.name
+
+    /** Operasyon onay bilgisinin girdileri: bunlar aynıyken bilgi (ve pahalı tehdit taraması) değişmez. */
+    private data class OperationKey(
+        val chapter: Int,
+        val variant: Int,
+        val day: Int,
+        val level: Int,
+        val preparations: List<Boolean>,
+        val companions: List<String>,
+    )
+
+    private val operationCache = object : LinkedHashMap<OperationKey, com.yukselis.engine.world.WorldEngine.OperationInfo>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<OperationKey, com.yukselis.engine.world.WorldEngine.OperationInfo>?) =
+            size > OPERATION_CACHE
+    }
+
+    /**
+     * `WorldEngine.operationInfo` her üs görünümünde sahne taraması ve düşman çözümü yapar; sonucu bölüm, varyant, gün,
+     * oyuncu seviyesi, hazırlık durumu ve yoldaş listesi değişmedikçe aynıdır, o yüzden küçük bir önbellekte tutulur.
+     */
+    private fun operationInfo(state: WorldState, variant: Int): com.yukselis.engine.world.WorldEngine.OperationInfo? {
+        val ch = content.chapters.get(state.chapter) ?: return null
+        val key = OperationKey(
+            ch.no, variant, state.day, state.player.level,
+            ch.preparations.map { state.hasFlag(it.flag) },
+            npcEngine.companions(state).map { it.id },
+        )
+        synchronized(operationCache) { operationCache[key] }?.let { return it }
+        val info = world.operationInfo(state, variant) ?: return null
+        synchronized(operationCache) { operationCache[key] = info }
+        return info
+    }
 
     private fun hubView(state: WorldState, lang: Lang): HubView {
         val d = state.dayState
@@ -285,7 +325,7 @@ class StoryEngine(val content: Content) {
             operations = world.operationChoices(state).mapNotNull { (i, region) ->
                 val ch = content.chapters.get(state.chapter) ?: return@mapNotNull null
                 val op = ch.operations[i]
-                val info = world.operationInfo(state, i)
+                val info = operationInfo(state, i)
                 OperationChoiceView(
                     index = i,
                     title = text((if (op.title == LText.EMPTY) ch.title else op.title)[lang], state, lang),
@@ -383,6 +423,7 @@ class StoryEngine(val content: Content) {
                 alive = e.alive,
                 phaseThresholds = d.phases.map { it.threshold },
                 weaknessKey = if (e.analyzed) d.weakness else null,
+                talkable = CombatEngine.talkable(d),
             )
         }
         val skills = p.skills.mapNotNull { s ->
@@ -418,6 +459,7 @@ class StoryEngine(val content: Content) {
         }
         return CombatView(
             tacticsUnlocked = state.act >= 2 || state.variable(CombatEngine.VAR_FIGHTS) >= CombatEngine.TACTICS_UNLOCK_FIGHTS,
+            canFlee = c.spec.flee != null && enemies.none { it.boss && it.alive },
             round = c.round,
             enemies = enemies,
             stamina = c.stamina,
@@ -452,7 +494,9 @@ class StoryEngine(val content: Content) {
         if (newGamePlus) {
             // Döngüyü hatırlayan bir anomali: her stat +NG_PLUS_STATS.
             s = s.copy(flags = s.flags + NG_PLUS_FLAG)
-            s = s.copy(player = s.player.copy(stats = Stat.entries.fold(s.player.stats) { st, k -> st.plus(k, NG_PLUS_STATS) }))
+            // Bonus üst sınırları yükseltir: can ve mana yeni üst sınıra doldurulur (yoksa Döngü eksik canla başlardı).
+            val boosted = s.player.copy(stats = Stat.entries.fold(s.player.stats) { st, k -> st.plus(k, NG_PLUS_STATS) })
+            s = s.copy(player = boosted.copy(hp = boosted.maxHp, mp = boosted.maxMp))
         }
         return npcEngine.ensure(effects.newDaily(s).state)
     }
@@ -706,7 +750,30 @@ class StoryEngine(val content: Content) {
 
     // ---- Hikaye ----
 
-    fun view(state: WorldState, lang: Lang): SceneView {
+    /**
+     * Önceki sahneler (en çok [WorldState.HISTORY_LIMIT] pasaj), dile çözülmüş. Yalnız "önceki sahneler" sayfası
+     * açılınca gerekir; arayüz [view]'i `withHistory = false` ile çağırıp bunu sayfa açılırken isteyebilir. Gün
+     * akışında ([WorldState.HUB]) boştur ([view] ile aynı).
+     *
+     * Her pasaj, seçim anında kaydedilen görünür parçalarla ([HistoryEntry.shown]) çizilir; kayıt yoksa (eski kayıt)
+     * şimdiki duruma göre.
+     */
+    fun history(state: WorldState, lang: Lang): List<PassageView> {
+        if (state.sceneId == WorldState.HUB) return emptyList()
+        return state.history.mapNotNull { entry ->
+            val past = content.scenes[entry.sceneId] ?: return@mapNotNull null
+            val chosen = past.choices.firstOrNull { it.id == entry.choiceId }
+            // Geçmiş pasaj kendi odak NPC'siyle çözülür ("@" sonraki olaya sızmasın).
+            val then = state.copy(focusNpc = entry.focus)
+            passage(past, then, lang, entry.shown).copy(chosenLabel = chosen?.let { text(it.label[lang], then, lang) })
+        }
+    }
+
+    /**
+     * Güncel sahne. `withHistory = false` verilirse [SceneView.history] boş döner ve geçmiş pasajlar çözülmez
+     * (yoksa her çağrıda 12 pasaj); geçmiş [history] ile ayrıca alınır.
+     */
+    fun view(state: WorldState, lang: Lang, withHistory: Boolean = true): SceneView {
         if (state.sceneId == WorldState.HUB) {
             val hub = hubView(state, lang)
             val t = content.texts
@@ -726,13 +793,7 @@ class StoryEngine(val content: Content) {
             )
         }
         val scene = scene(state.sceneId)
-        val history = state.history.mapNotNull { entry ->
-            val past = content.scenes[entry.sceneId] ?: return@mapNotNull null
-            val chosen = past.choices.firstOrNull { it.id == entry.choiceId }
-            // Geçmiş pasaj kendi odak NPC'siyle çözülür ("@" sonraki olaya sızmasın).
-            val then = state.copy(focusNpc = entry.focus)
-            passage(past, then, lang).copy(chosenLabel = chosen?.let { text(it.label[lang], then, lang) })
-        }
+        val history = if (withHistory) history(state, lang) else emptyList()
         val visibleChoices = scene.choices.filter { it.showWhen?.test(state) ?: true }
         val important = state.dayState.currentEvent?.let { content.events[it]?.important } == true
         val opinions = npcEngine.opinions(state, scene, visibleChoices, important).map { o ->
@@ -810,7 +871,8 @@ class StoryEngine(val content: Content) {
         val witnessed = npcEngine.interpret(applied0.state, moral, state.dayState.currentEvent)
         val applied = EffectApplier.Result(witnessed.state, applied0.notices + witnessed.notices)
         var next = applied.state.copy(
-            history = (applied.state.history + HistoryEntry(scene.id, choice.id, state.focusNpc)).takeLast(WorldState.HISTORY_LIMIT),
+            // Görünen parçalar seçimden ÖNCEKİ duruma göre kaydedilir: oyuncunun okuduğu metin budur.
+            history = (applied.state.history + HistoryEntry(scene.id, choice.id, state.focusNpc, shownParts(scene, state))).takeLast(WorldState.HISTORY_LIMIT),
             chronicle = chronicleAfter(applied.state, state, scene.id, choice, chosenEffects),
         )
         val checkNotices = mutableListOf<Notice>()
@@ -1110,25 +1172,34 @@ class StoryEngine(val content: Content) {
     private fun scene(id: String): Scene =
         content.scenes[id] ?: throw IllegalStateException("Tanımsız sahne: $id")
 
-    private fun passage(scene: Scene, state: WorldState, lang: Lang) = PassageView(
-        sceneId = scene.id,
-        placeName = placeName(scene.place, lang),
-        // Anlatı sezgisi (koşullu ama Sistem/Yankı sesi olmayan satır) paragrafların sonuna eklenir.
-        paragraphs = scene.paragraphs
-            .filter { it.condition?.test(state) ?: true }
-            .map { text(it.text[lang], state, lang) } +
-            scene.insights.filter { it.narration && it.condition.test(state) }.map { text(it.text[lang], state, lang) },
-        notices = scene.notices
-            .filter { it.condition?.test(state) ?: true }
-            .map { noticeView(it.notice, state, lang) },
-        insights = scene.insights
-            .filter { !it.narration && it.condition.test(state) }
-            .map { i ->
+    /** Sahnenin `state`'e göre görünen koşullu parçaları (tanımdaki sıra numaraları). */
+    private fun shownParts(scene: Scene, state: WorldState) = com.yukselis.engine.core.ShownParts(
+        paragraphs = scene.paragraphs.indices.filter { scene.paragraphs[it].condition?.test(state) ?: true },
+        insights = scene.insights.indices.filter { scene.insights[it].condition.test(state) },
+        notices = scene.notices.indices.filter { scene.notices[it].condition?.test(state) ?: true },
+    )
+
+    /**
+     * `shown` verilirse (geçmiş pasaj) koşullar yeniden sınanmaz; o an görünen parçalar çizilir. İçerik sonradan
+     * değişmiş ve sıra numarası sahnede kalmamışsa o parça atlanır.
+     */
+    private fun passage(scene: Scene, state: WorldState, lang: Lang, shown: com.yukselis.engine.core.ShownParts? = null): PassageView {
+        val parts = shown ?: shownParts(scene, state)
+        val insights = parts.insights.mapNotNull { scene.insights.getOrNull(it) }
+        return PassageView(
+            sceneId = scene.id,
+            placeName = placeName(scene.place, lang),
+            // Anlatı sezgisi (koşullu ama Sistem/Yankı sesi olmayan satır) paragrafların sonuna eklenir.
+            paragraphs = parts.paragraphs.mapNotNull { scene.paragraphs.getOrNull(it) }.map { text(it.text[lang], state, lang) } +
+                insights.filter { it.narration }.map { text(it.text[lang], state, lang) },
+            notices = parts.notices.mapNotNull { scene.notices.getOrNull(it) }.map { noticeView(it.notice, state, lang) },
+            insights = insights.filter { !it.narration }.map { i ->
                 // Stat koşullu sezgi "[ALG]" öneki almaz (Paket 2): kilit etiketi "[ALG 6]" ile karışıyordu; arayüz
                 // turkuaz çizgiyle ayırır. Öneksiz satır Yankı'nın sesidir.
                 InsightView(text(i.text[lang], state, lang), echo = !isStatGate(i.condition))
             },
-    )
+        )
+    }
 
     private fun isStatGate(c: Condition): Boolean = when (c) {
         is Condition.StatAtLeast -> true

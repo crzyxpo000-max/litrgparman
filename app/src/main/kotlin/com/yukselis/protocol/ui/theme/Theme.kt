@@ -70,6 +70,10 @@ data class GameColors(
     val companion: Color,
     /** Kule, izler, destansı nadirlik. */
     val violet: Color,
+    /** Çerçeveli düğmenin ve Material `outline`ın çizgisi (ince çizgiden bir kademe belirgin). */
+    val outline: Color,
+    /** Yankı satırının kanal kayması: sol kenardaki ince mavi çizgi. */
+    val echoShift: Color,
 )
 
 private val DarkGame = GameColors(
@@ -91,6 +95,8 @@ private val DarkGame = GameColors(
     unique = Color(0xFFFFE08A),
     companion = Color(0xFFF48FB1),
     violet = Color(0xFFC39BFF),
+    outline = Color(0xFF2E4566),
+    echoShift = Color(0xFF2C6BFF),
 )
 
 /** Açık tema: aynı kimlik, gündüz okuması için. Bütün vurgular beyaz zeminde en az AA (4,5:1). */
@@ -113,6 +119,8 @@ private val LightGame = GameColors(
     unique = Color(0xFF7A5C00),
     companion = Color(0xFFA3305F),
     violet = Color(0xFF6A3FB5),
+    outline = Color(0xFF8A9AB0),
+    echoShift = Color(0xFF2C6BFF),
 )
 
 private fun scheme(g: GameColors): ColorScheme {
@@ -144,11 +152,15 @@ private fun scheme(g: GameColors): ColorScheme {
         surfaceContainerHighest = g.panelHigh,
         inverseSurface = g.echoPaper,
         inverseOnSurface = g.echoInk,
-        outline = if (g.isDark) Color(0xFF2E4566) else Color(0xFF8A9AB0),
+        outline = g.outline,
         outlineVariant = g.line,
         scrim = Color.Black,
     )
 }
+
+// Şemalar bir kez kurulur: her bileşimde yeni ColorScheme verilirse MaterialTheme altındaki her şey yeniden bileşir.
+private val DarkScheme = scheme(DarkGame)
+private val LightScheme = scheme(LightGame)
 
 val LocalGameColors = staticCompositionLocalOf { DarkGame }
 
@@ -316,7 +328,7 @@ fun YukselisTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composable ()
     }
     CompositionLocalProvider(LocalGameColors provides game, LocalReduceMotion provides reduce) {
         MaterialTheme(
-            colorScheme = scheme(game),
+            colorScheme = if (dark) DarkScheme else LightScheme,
             typography = GameTypography,
             shapes = MaterialShapes,
             content = content,

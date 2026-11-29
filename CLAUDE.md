@@ -9,7 +9,7 @@ Verilen tasarım kararları: `docs/DECISIONS.md`. Belirsiz bir noktada varsayım
 
 - **Hikaye yapısı değişikliği (bölüm, üs/görev, konum, son tarih; `docs/CHAPTERS.md`, `docs/STORY_FLOW.md`, DECISIONS #130–#139) bitti.**
 - **Aşama 9 (denge ve yayın) bitti; imzalama anahtarı ve Play Console kullanıcıda.** Aşama 0–7 tamam. Aşama 7: Perde 2–4 ve sonlar (`docs/PERDE2_4.md` içerik sözleşmesi: perdeler, bölgeler, ortak bayraklar, son koşulları, partiler).
-- Oyuncu gözüyle inceleme (`docs/INCELEME_AKIS.md`) ve Paket 1–9 (`docs/UI_REVIEW.md`, DECISIONS #151–#196) tamamlandı; açık maddeler ve önerilen sıra `DEVIR.md`'de.
+- Oyuncu gözüyle inceleme (`docs/INCELEME_AKIS.md`) ve Paket 1–9 (`docs/UI_REVIEW.md`, DECISIONS #151–#196) ve kod incelemesi düzeltmeleri (#197–#208) tamamlandı; açık maddeler ve önerilen sıra `DEVIR.md`'de.
 - Aşama 8 kaldırıldı. Aşama 6: Perde 1 dikey dilimi (`docs/PERDE1.md`; 48 olay, yeni açılış, zindanlar).
 - Aşama 5 tamam. Aşama 5: NPC sistemi (`npc/`: 4 eksen, hafıza, gündem, eşikler, ölüm, yoldaşlar, düello,
   Küresel Sıralama, yoldaş görüşleri, güce tepkiler, bilgi günlüğü, yalanlar, izler, Ordu modeli).
@@ -108,7 +108,8 @@ Sürümler: Gradle 9.1, AGP 8.13.2, Kotlin 2.2.21, JDK 25 (Android Studio JBR). 
 - Sınıflar: her eğilime 1 `temel`; `gizli` sınıfların `kosul` + `egilimler` (Yankı'nın önerisi) alanı; temel/gizli
   sınıfa tam 2 `evrim` (kademe E). Yetenekler: her eğilime tam 1 `benzersiz` yetenek (`egilim` alanıyla).
 - Anahtarlar Türkçe ASCII: `sahneler`, `paragraflar`, `bildirimler`, `secenekler`, `etiket`, `gerekli`,
-  `goster`, `etkiler`, `sonraki`, `kosul`, `son`, `yer`.
+  `goster`, `etkiler`, `sonraki`, `kosul`, `son`, `yer`. Sahne, seçenek, `zar`, olay ve paragrafta **bilinmeyen anahtar hatadır**
+  (seçenekte `kosul` değil `goster`); okunamayan değer de hatadır (`son: yes` değil `true`; DECISIONS #208).
 - Oyuncuya görünen **her** metin `{ "tr": ..., "en": ... }`. İngilizce çeviri değil, Kuzey Amerika
   yerelleştirmesidir (birimler: mil/lb/°F; deyimler; kültürel referanslar). Eşleme tablosu GDD'de.
 - Metne **asla isim yazma**; belirteç kullan:
@@ -122,7 +123,7 @@ Sürümler: Gradle 9.1, AGP 8.13.2, Kotlin 2.2.21, JDK 25 (Android Studio JBR). 
 - Koşullar: `stat`, `bayrak`, `bayrak_yok`, `degisken_min`, `ahlak_min`, `ahlak_max`, `seviye_min`, `egilim_min`,
   `yetenek`, `unvan`, `sinif`, `esya`, `itibar_min`. Birden çok anahtar = VE.
 - Savaş: seçenekte `{"savas": {"dusmanlar": [...], "ortam": [tavan|su|yanici|karanlik|dar_gecit], "kazan": sahne, "kaybet": sahne?, "kac": sahne?}}`;
-  `sonraki` gerekmez. Düşmanlar `enemies.yaml` (`dusmanlar`), uyanışlar `awakenings.yaml` (`uyanislar`). Saldırı metninde `{dusman}` = düşman adı.
+  `sonraki` gerekmez. **`kac` yoksa o savaştan kaçılamaz** (düğme gizlenir); boss ve `npc:` rakibi konuşarak savaştan çıkarılamaz (#197). Düşmanlar `enemies.yaml` (`dusmanlar`), uyanışlar `awakenings.yaml` (`uyanislar`). Saldırı metninde `{dusman}` = düşman adı.
   Türkçe savaş metinlerinde dinamik isme ek getirme ("{target}'e" yok); ismi özne yap.
 - Koşul `degisken_max` da var. Savaş sonrası bağlam değişkenleri: `_savas_kazanildi`, `_savas_en_dusuk_can`, `_savas_kademe_farki`, `_savas_boss`, `_savas_ezme`.
 - `story/90_sistem.yaml`: `son_hasat` (Demir Mod ölümü).
@@ -203,6 +204,8 @@ Sürümler: Gradle 9.1, AGP 8.13.2, Kotlin 2.2.21, JDK 25 (Android Studio JBR). 
 - Uygulama içi dil `ProvideLanguage` (App.kt) ile seçilir; cihaz dilinden bağımsız ve anında değişir.
 - Türkçe büyük harf dönüşümünde yerel ayar kullan (`uppercase(locale)`): i → İ.
 - Türkçe metinde sayıya ek getirme ("Aşama 4'te" sayıya göre değişir); "Aşama %d ile" gibi eksiz kalıp kullan.
+- Kayıt G/Ç'si yalnız `data/SaveQueue` üzerinden (tek sıra, uygulama ömürlü; ana iş parçacığında dosya okuma/yazma yok, #206). Hikaye/üs eylemleri
+  çizildikleri `turn` ile gönderilir (`viewModel.choose(id, ui.turn)`); sekme/alt sayfa görünümleri `UiState.views` (`GameViews`, tembel) içindedir (#207).
 - Kayıt: her seçimden ve her Sistem eyleminden sonra ve `onStop`'ta otomatik; dosyalar `files/saves/*.json`, Auto Backup kapsamında. Yükleme öncesi mevcut Normal mod oturumu `SaveManager.PREVIOUS_SESSION` (`onceki`) yuvasına alınır (DECISIONS #180).
 - Kendini açan arayüz: Yetenekler ve Çanta sekmeleri `StatusView.tabs` içinde yoksa gizlidir. `StatusView.showHidden/showRank/showRelations/showMap/showArmy/showKnowledge/showMana/showGrade/showStamina/showDanger/showCrystals`
   ilgili sistem oyuna girene kadar göstergeleri gizler (DECISIONS #181); `CombatView.tacticsUnlocked` yanlışken savaş ekranı

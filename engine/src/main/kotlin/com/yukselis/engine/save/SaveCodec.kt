@@ -125,7 +125,17 @@ object SaveCodec {
             putIntMap("army", p.army)
         }
         putJsonArray("history") {
-            state.history.forEach { h -> addJsonObject { put("s", h.sceneId); put("c", h.choiceId); h.focus?.let { put("f", it) } } }
+            state.history.forEach { h ->
+                addJsonObject {
+                    put("s", h.sceneId); put("c", h.choiceId); h.focus?.let { put("f", it) }
+                    // Seçim anında görünen parçalar (isteğe bağlı anahtarlar; yoksa "bilinmiyor").
+                    h.shown?.let { sh ->
+                        putJsonArray("p") { sh.paragraphs.forEach { add(it) } }
+                        putJsonArray("i") { sh.insights.forEach { add(it) } }
+                        putJsonArray("n") { sh.notices.forEach { add(it) } }
+                    }
+                }
+            }
         }
         putJsonObject("claims") { state.firstClaims.toSortedMap().forEach { (k, v) -> put(k, v) } }
         putJsonArray("prompts") {
@@ -432,7 +442,10 @@ object SaveCodec {
                 val h = e.jsonObject
                 val s = h.string("s")
                 val c = h.string("c")
-                if (s != null && c != null) HistoryEntry(s, c, h.string("f")) else null
+                fun ints(key: String) = (h[key] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.intOrNull }
+                // "p" yoksa (bu alandan önceki kayıt) görünen parçalar bilinmiyor: geçmiş şimdiki duruma göre çizilir.
+                val shown = ints("p")?.let { com.yukselis.engine.core.ShownParts(it, ints("i") ?: emptyList(), ints("n") ?: emptyList()) }
+                if (s != null && c != null) HistoryEntry(s, c, h.string("f"), shown) else null
             } ?: emptyList(),
             ended = o.bool("ended"),
             firstClaims = (o["claims"] as? JsonObject)?.mapNotNull { (k, v) -> v.jsonPrimitive.contentOrNull?.let { k to it } }?.toMap() ?: emptyMap(),

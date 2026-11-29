@@ -162,14 +162,43 @@ class EffectApplier(private val content: Content) {
         // Aşama 7: eşikler her perdede yeniden kurulur; olay önce perdeye özel `dikkat_<n>_p<perde>`, yoksa
         // (yalnızca o perdeye uygunsa) genel `dikkat_<n>`.
         for (t in ATTENTION_THRESHOLDS) {
-            val flag = attentionFlag(t, s.act)
-            if (before < t && after >= t && !s.hasFlag(flag)) {
-                s = s.copy(flags = s.flags + flag)
-                val eventId = listOf("dikkat_${t}_p${s.act}", "dikkat_$t").firstOrNull { id ->
-                    content.events[id]?.let { it.acts.isEmpty() || s.act in it.acts } == true
-                }
-                if (eventId != null) s = s.copy(seeds = s.seeds + com.yukselis.engine.world.Seed(eventId, s.day))
-                notices += Notice(NoticeKind.ECHO, texts.format("dikkat_esik", "n" to t), listOf(texts.format("dikkat_esik_$t")))
+            if (before < t && after >= t) {
+                val r = crossAttentionThreshold(s, t)
+                s = r.state
+                notices += r.notices
+            }
+        }
+        return Result(s, notices)
+    }
+
+    /**
+     * Bir Dikkat eşiği bu perdede geçildi: perdenin işareti konur, eşik olayı tohumlanır, Yankı bildirimi üretilir.
+     * İşaret zaten varsa hiçbir şey olmaz (eşik perde başına bir kez).
+     */
+    private fun crossAttentionThreshold(state: WorldState, t: Int): Result {
+        val flag = attentionFlag(t, state.act)
+        if (state.hasFlag(flag)) return Result(state, emptyList())
+        var s = state.copy(flags = state.flags + flag)
+        val eventId = listOf("dikkat_${t}_p${s.act}", "dikkat_$t").firstOrNull { id ->
+            content.events[id]?.let { it.acts.isEmpty() || s.act in it.acts } == true
+        }
+        if (eventId != null) s = s.copy(seeds = s.seeds + com.yukselis.engine.world.Seed(eventId, s.day))
+        return Result(s, listOf(Notice(NoticeKind.ECHO, texts.format("dikkat_esik", "n" to t), listOf(texts.format("dikkat_esik_$t")))))
+    }
+
+    /**
+     * Perde değişti: Dikkat yarıya iner ve eşikler yeni perde için yeniden kurulur (DECISIONS #116, #118). Yarılanmış
+     * değerin zaten üstünde kaldığı eşikler yeni perdede geçilmiş sayılır (normal eşik yoluyla: işaret, tohum, bildirim);
+     * yoksa Dikkat önce eşiğin altına sönüp yeniden tırmanmadıkça o perdenin eşik olayları hiç gelmezdi.
+     */
+    private fun rearmAttention(state: WorldState): Result {
+        var s = state.copy(attention = state.attention / 2)
+        val notices = mutableListOf<Notice>()
+        for (t in ATTENTION_THRESHOLDS) {
+            if (s.attention >= t) {
+                val r = crossAttentionThreshold(s, t)
+                s = r.state
+                notices += r.notices
             }
         }
         return Result(s, notices)
@@ -507,7 +536,11 @@ class EffectApplier(private val content: Content) {
         val actBefore = s.act
         s = GameClock.advance(s, days)
         // Yeni perde, yeni gözler: Dikkat yarıya iner (eşikler perde başına yeniden kurulur; DECISIONS #116).
-        if (s.act != actBefore) s = s.copy(attention = s.attention / 2)
+        if (s.act != actBefore) {
+            val r = rearmAttention(s)
+            s = r.state
+            notices += r.notices
+        }
         val fresh = newDaily(s)
         return Result(fresh.state, notices + fresh.notices)
     }
@@ -561,8 +594,29 @@ class EffectApplier(private val content: Content) {
         return Result(state.copy(prompts = state.prompts + prompt), listOf(Notice(NoticeKind.QUEST, texts.format("meslek_teklifi"))))
     }
 
+    /**
+     * Kuyruktaki geçerliliğini yitirmiş istemleri düzeltir: girdisi artık olmayan (evrilmiş ya da kaynaştırılmış)
+     * yetenek için bekleyen yetenek evrimi ve kaynaştırma istemleri atılır (yoksa Kabul her dokunuşta reddedilirdi);
+     * bekleyen kademe evriminin seçenekleri şimdiki sınıfa göre yenilenir (sınıf, istem kuyruğa girdikten sonra
+     * seçilmiş olabilir).
+     */
+    fun refreshPrompts(state: WorldState): WorldState {
+        if (state.prompts.isEmpty()) return state
+        val p = state.player
+        fun maxed(id: String) = (p.skill(id)?.level ?: 0) >= Progression.SKILL_MAX_LEVEL
+        val prompts = state.prompts.mapNotNull { prompt ->
+            when (prompt.kind) {
+                PromptKind.SKILL_EVOLUTION -> prompt.takeIf { it.subject != null && maxed(it.subject) }
+                PromptKind.FUSION -> prompt.takeIf { pr -> content.fusions.firstOrNull { it.id == pr.subject }?.inputs?.all(::maxed) == true }
+                PromptKind.EVOLUTION -> Grade.fromKey(prompt.subject)?.let { prompt.copy(options = evolutionOptions(p.classId, it)) } ?: prompt
+                else -> prompt
+            }
+        }
+        return if (prompts == state.prompts) state else state.copy(prompts = prompts)
+    }
+
     fun checkTriggers(state: WorldState): Result {
-        var s = state
+        var s = refreshPrompts(state)
         val notices = mutableListOf<Notice>()
         fun enqueue(prompt: SystemPrompt, notice: Notice) {
             if (s.prompts.none { it.kind == prompt.kind && it.subject == prompt.subject }) {
@@ -575,6 +629,15 @@ class EffectApplier(private val content: Content) {
         if (p.classId == null && p.level >= Progression.CLASS_OFFER_LEVEL && content.classes.isNotEmpty()) {
             val options = classOffer(s)
             if (options.isNotEmpty()) enqueue(SystemPrompt(PromptKind.CLASS_OFFER, options), Notice(NoticeKind.CLASS, texts.format("sinif_teklifi")))
+        }
+        // Sınıf teklifi kademe evriminden önce çözülür: evrim seçenekleri seçilen sınıfa göre kurulur (tek bir büyük XP
+        // ödülü sınıfsız oyuncuyu iki kapıdan birden geçirirse evrim istemi levelUp'ta, teklif burada eklenir).
+        val offerAt = s.prompts.indexOfFirst { it.kind == PromptKind.CLASS_OFFER }
+        val evoAt = s.prompts.indexOfFirst { it.kind == PromptKind.EVOLUTION }
+        if (evoAt in 0 until offerAt) {
+            val offer = s.prompts[offerAt]
+            val rest = s.prompts.filterIndexed { i, _ -> i != offerAt }
+            s = s.copy(prompts = rest.take(evoAt) + offer + rest.drop(evoAt))
         }
 
         if (Progression.PROFESSIONS_ENABLED && p.level >= Progression.PROFESSION_OFFER_LEVEL) {

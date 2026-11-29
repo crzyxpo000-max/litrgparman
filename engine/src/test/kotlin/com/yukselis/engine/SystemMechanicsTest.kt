@@ -417,6 +417,10 @@ class SystemMechanicsTest {
         // Önce yetenek evrimi: alev_oku gider.
         s = s.copy(prompts = listOf(s.prompts.first { it.kind == PromptKind.SKILL_EVOLUTION && it.subject == "alev_oku" }, fusion))
         s = engine.resolvePrompt(s, content.skills.getValue("alev_oku").evolutions.first(), lang).state
+        // Girdisi giden kaynaştırma istemi kuyruktan düşer (Kabul'e her dokunuşta reddedilmek yerine).
+        assertTrue(s.prompts.none { it.kind == PromptKind.FUSION })
+        // Bayat istem bir şekilde kuyrukta kalmışsa (eski kayıt) Kabul yine reddedilir.
+        s = s.copy(prompts = listOf(fusion))
         try {
             engine.resolvePrompt(s, PromptKind.ACCEPT, lang)
             fail("Girdisi kalmayan kaynaştırma reddedilmeli")
